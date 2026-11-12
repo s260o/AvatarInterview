@@ -13,6 +13,7 @@ import time
 import wave
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import quote
 
 from dotenv import load_dotenv
@@ -76,6 +77,10 @@ TTS_TIMEOUT_SEC = float(os.environ.get("GEMINI_TTS_TIMEOUT_SEC", "15"))
 TTS_VOICE = os.environ.get("GEMINI_TTS_VOICE", "Charon")
 # 面接官の短い返答に深い思考は不要。レイテンシ優先で low を既定にする（gemini-3.7-flash は minimal 非対応）
 CHAT_THINKING_LEVEL = os.environ.get("GEMINI_CHAT_THINKING_LEVEL", "low")
+# Gemini Live（音声の逐次送受信）。/ws/interview/live で使う
+LIVE_MODEL = os.environ.get("GEMINI_LIVE_MODEL", "gemini-3.8-live")
+LIVE_VOICE = os.environ.get("GEMINI_LIVE_VOICE", TTS_VOICE)
+LIVE_TURN_TIMEOUT_SEC = float(os.environ.get("GEMINI_LIVE_TURN_TIMEOUT_SEC", "30"))
 
 # ============================================================
 # オープンラボモード（OPEN_LAB_MODE=1）
@@ -476,7 +481,8 @@ async def reset_session():
 #   自分の状態を報告しつつ、溜まっている操作コマンドを受け取って実行する。
 #   参加者のヘッドセットには条件ラベル等を一切表示しないための仕組み。
 # ============================================================
-EXPERIMENT_COMMAND_TYPES = {"start_next", "end_session", "set_participant", "reset_participant", "recover_avatar", "expression"}
+EXPERIMENT_COMMAND_TYPES = {"start_next", "end_session", "set_participant", "reset_participant", "recover_avatar", "expression",
+                            "set_backchannel_chance"}
 QUEST_TIMEOUT_SEC = 3.0  # これ以上ポーリングが無ければ「未接続」とみなす
 
 EXPERIMENT = {
@@ -492,6 +498,7 @@ class ExperimentCommand(BaseModel):
     participant_id: str | None = None
     group: int | None = None
     label: str | None = None  # type="expression" のときの表情ラベル
+    value: float | None = None  # type="set_backchannel_chance" のときの確率（0〜1）
 
 
 @app.get("/experimenter")
@@ -514,6 +521,8 @@ async def experiment_command(cmd: ExperimentCommand):
             raise HTTPException(status_code=400, detail="群は 1〜4 で指定してください。")
     if cmd.type == "expression" and cmd.label not in EXPRESSION_LABELS:
         raise HTTPException(status_code=400, detail=f"未知の表情ラベルです: {cmd.label}")
+    if cmd.type == "set_backchannel_chance" and (cmd.value is None or not 0 <= cmd.value <= 1):
+        raise HTTPException(status_code=400, detail="相槌の確率は 0〜1 で指定してください。")
 
     # Unity の JsonUtility は null を扱えないため空文字 / 0 で埋める
     entry = {
@@ -522,6 +531,7 @@ async def experiment_command(cmd: ExperimentCommand):
         "participant_id": (cmd.participant_id or "").strip(),
         "group": cmd.group or 0,
         "label": cmd.label or "",
+        "value": cmd.value if cmd.value is not None else 0,
     }
     EXPERIMENT["next_id"] += 1
     EXPERIMENT["pending"].append(entry)
@@ -580,6 +590,127 @@ async def experiment_expressions():
     return {"groups": EXPRESSION_GROUPS, "policy": EXPRESSION_POLICY_VERSION}
 
 
+# ============================================================
+# 総評（実験の最後に実験者が読み上げる）
+#   面接ごとの「質問」と「回答の文字起こし」を参加者ごとにため、
+#   全面接の後に Gemini で総評を作って実験者用ページに表示する。
+#   観点は教示で伝えている「具体性・論理性・自己理解・伝達力」。
+#   点数・合否・面接ごとの比較・面接官や AI／システムには触れない（条件の違いや実態が伝わらないように）。
+# ============================================================
+TRANSCRIPTS: dict[str, dict[int, list[dict]]] = {}   # 参加者ID -> 面接の回 -> [{question, answer}]
+FEEDBACK: dict[str, dict] = {}                        # 参加者ID -> 直近に作った総評
+FEEDBACK_TIMEOUT_SEC = float(os.environ.get("GEMINI_FEEDBACK_TIMEOUT_SEC", "40"))
+
+FEEDBACK_PROMPT = """あなたは就職面接の評価担当者です。
+以下は、ある参加者が受けた模擬就職面接（複数回）での、面接官の質問と参加者の回答です。
+回答は音声認識による文字起こしのため、誤字や途切れが含まれることがあります。
+これをもとに、面接の最後に担当者が参加者本人へ口頭で伝える「総評」を作ってください。
+
+【観点】具体性、論理性、自己理解、伝達力
+【書き方】
+- 400字程度。話し言葉の「です・ます」調で、そのまま読み上げられる文章にする。見出し・箇条書き・記号は使わない。
+- 良かった点を2つ、今後さらに良くなる点を1〜2つ。それぞれ、実際の回答内容に具体的に触れる。
+- 前向きで、相手を傷つけない表現にする。
+【書かないこと】
+- 点数・順位・合否・採用の可能性。
+- 何回目の面接が良かった・悪かったといった、面接ごとの比較。
+- 面接官、アバター、AI、システム、評価の方法についての言及。
+- 文字起こしの誤りと思われる部分を推測で補った内容。"""
+
+
+def record_qa(participant_id, session_number, question: str, answer: str) -> None:
+    """面接の質問と回答を1組ためる（Live 経路・旧経路の両方から呼ぶ）。"""
+    if OPEN_LAB_MODE or not participant_id or not answer:
+        return
+    try:
+        n = int(session_number or 0)
+    except (TypeError, ValueError):
+        n = 0
+    TRANSCRIPTS.setdefault(str(participant_id), {}).setdefault(n, []).append(
+        {"question": question or "", "answer": answer})
+
+
+class FeedbackRequest(BaseModel):
+    participant_id: str
+
+
+@app.get("/api/experiment/feedback")
+async def get_feedback(participant_id: str):
+    if OPEN_LAB_MODE:
+        raise HTTPException(status_code=404, detail="オープンラボモードでは使えません。")
+    sessions = TRANSCRIPTS.get(participant_id, {})
+    return {
+        "participant_id": participant_id,
+        "sessions": sorted(k for k in sessions if k),
+        "answers": sum(len(v) for v in sessions.values()),
+        "feedback": FEEDBACK.get(participant_id),
+    }
+
+
+@app.post("/api/experiment/feedback")
+async def make_feedback(req: FeedbackRequest):
+    if OPEN_LAB_MODE:
+        raise HTTPException(status_code=404, detail="オープンラボモードでは使えません。")
+    pid = req.participant_id.strip()
+    sessions = TRANSCRIPTS.get(pid, {})
+    if not sessions:
+        raise HTTPException(status_code=400, detail=f"参加者 {pid} の回答がまだありません。")
+
+    lines = []
+    for n in sorted(sessions):
+        lines.append(f"■ 面接{n if n else ''}")
+        for qa in sessions[n]:
+            lines.append(f"面接官：{qa['question']}")
+            lines.append(f"参加者：{qa['answer']}")
+    transcript = "\n".join(lines)
+
+    t0 = time.perf_counter()
+    try:
+        interaction = await asyncio.to_thread(
+            call_with_deadline, chat_client.interactions.create, FEEDBACK_TIMEOUT_SEC,
+            model=CHAT_MODEL, system_instruction=FEEDBACK_PROMPT, input=transcript,
+            generation_config={"thinking_level": CHAT_THINKING_LEVEL}, store=False,
+            timeout=FEEDBACK_TIMEOUT_SEC,
+        )
+    except Exception as e:
+        raise_gemini_error("総評", e)
+    text = (interaction.output_text or "").strip()
+    dt = time.perf_counter() - t0
+    FEEDBACK[pid] = {
+        "text": text,
+        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "sessions": sorted(k for k in sessions if k),
+        "answers": sum(len(v) for v in sessions.values()),
+        "model": CHAT_MODEL,
+    }
+    logger.info("FEEDBACK participant=%s sessions=%s answers=%d %.2fs", pid, FEEDBACK[pid]["sessions"],
+                FEEDBACK[pid]["answers"], dt)
+    log_conversation({"endpoint": "feedback", "participant_id": pid, "sessions": FEEDBACK[pid]["sessions"],
+                      "answers": FEEDBACK[pid]["answers"], "latency_sec": round(dt, 2), "text": text})
+    return FEEDBACK[pid]
+
+
+class DebugSettings(BaseModel):
+    max_probes: int | None = None         # None で既定（interview_questions.json）に戻す
+    drop_last_question: bool | None = None
+
+
+@app.post("/api/experiment/debug")
+async def experiment_debug(req: DebugSettings):
+    """動作確認用：追質問の上限・最後の主要質問の省略を切り替える（Live 経路のみ。サーバー再起動で既定に戻る）。
+    送った項目だけを変える。"""
+    if OPEN_LAB_MODE:
+        raise HTTPException(status_code=404, detail="オープンラボモードでは使えません。")
+    changes = {k: getattr(req, k) for k in req.model_fields_set}
+    if changes.get("max_probes") is not None and not 0 <= changes["max_probes"] <= 5:
+        raise HTTPException(status_code=400, detail="max_probes は 0〜5 で指定してください。")
+    if "drop_last_question" in changes:
+        changes["drop_last_question"] = bool(changes["drop_last_question"])
+    live_interview.set_debug(**changes)
+    logger.warning("EXPERIMENT debug: %s", live_interview.DEBUG)
+    return live_interview.DEBUG
+
+
 @app.get("/api/experiment/status")
 async def experiment_status():
     if OPEN_LAB_MODE:
@@ -590,6 +721,8 @@ async def experiment_status():
         "last_seen_sec": None if age is None else round(age, 1),
         "pending": EXPERIMENT["pending"],
         "quest": EXPERIMENT["quest_status"],
+        "live": live_interview.status(),
+        "debug": {**live_interview.DEBUG, "normal_max_probes": QUESTION_BANK["settings"]["max_probes"]},
         "voice": {
             "sender_connected": VOICE["sender"] is not None,
             "receivers": len(VOICE["receivers"]),
@@ -669,7 +802,8 @@ async def voice_recv(ws: WebSocket):
 #   supportive_v1（2026-10-20）: High を「支持的で、発話に適切に反応する傾聴行動」と定義。
 #   評価・賞賛・批判に見える表情（怪訝な顔・しかめっ面・呆れ・笑い・感心など）は実験中に出さない。
 #   経緯は output/hypothesis_review/仮説の変遷と先行研究の再点検_2026-10-20.md の8〜9節。
-EXPRESSION_POLICY_VERSION = "supportive_v1"
+#   supportive_v2（2026-10-27）: High は頷きと同時・面接官の発話中に笑顔。Low は常にやや硬い表情（Unity 側）。
+EXPRESSION_POLICY_VERSION = "supportive_v2"
 
 # 実験中に出してよい表情（分類つき）。EmotionManager.cs の _labels と同じ順・同じ文字列にすること。
 # 実験者ページの表情ボタンもこの分類で並ぶ。最終候補はモデル上の見え方を確認して決める。
@@ -717,14 +851,13 @@ SYSTEM_PROMPT = f"""あなたは就職面接を行う面接官です。
 {{"text": "発言内容", "expression": "ラベル名"}}
 """
 
+from interview_flow import load_question_bank
+QUESTION_BANK = load_question_bank()
+
 # ── オープンラボ用 ──
 # 本番の質問（QUESTION_SETS / RESERVE_QUESTIONS）とは話題が重ならないものにする。
 # 本番の質問を事前に知った人は回答を準備でき、評価不安や自己開示の測定に影響するため。
-DEMO_QUESTIONS = [
-    "最近ハマっていることを教えてください。",
-    "休日はどんなふうに過ごすことが多いですか。",
-    "今いちばん行ってみたい場所はどこですか。",
-]
+DEMO_QUESTIONS = [q["text"] for q in QUESTION_BANK["demo"]]
 # 評価・採点・合否には触れない（本番の締めは「評価されます」と告げるが、デモでは見せない）
 DEMO_CLOSING_TEXT = "ありがとうございました。デモはここまでです。体験していただきありがとうございました。"
 
@@ -774,51 +907,13 @@ INTERVIEW_RESPONSE_SCHEMA = {
 #   シード質問と締めの台詞は LLM を通さず逐語で送出するため、
 #   全参加者・全条件で完全に同一になる（人間条件のオペレータも同じ文を読む）。
 # ============================================================
+# 主要質問・予備質問は Server/interview_questions.json が原本（Live 経路の interview_flow.py と共通）
 QUESTION_SETS: dict[int, list[str]] = {
-    1: [
-        "自己紹介をお願いします。",
-        "学生時代に最も力を入れたことは何ですか。",
-        "そこで直面した課題と、その対処を教えてください。",
-    ],
-    2: [
-        "あなたの長所を一つ挙げてください。",
-        "それが活きた具体的な経験を教えてください。",
-        "逆に、改善したいと感じている点は何ですか。",
-    ],
-    3: [
-        "これまでで最も達成感を得た経験は何ですか。",
-        "その中であなたが果たした役割を教えてください。",
-        "難しかった点を、どのように乗り越えましたか。",
-    ],
-    4: [
-        "チームで取り組んだ経験を教えてください。",
-        "意見が対立したとき、どうしましたか。",
-        "その経験から学んだことを教えてください。",
-    ],
+    int(k): [q["text"] for q in v] for k, v in QUESTION_BANK["sets"].items()
 }
+# 予備質問: 主要シード3問を消化しても時間が余る場合に使う（旧経路のみ。Live 経路では使わない）
+RESERVE_QUESTIONS: dict[int, list[str]] = {int(k): list(v) for k, v in QUESTION_BANK["reserve"].items()}
 
-# 予備質問: 主要シード3問を消化しても時間が余る場合に使う（短答の参加者向け）。
-# 同じ話題に追質問を重ね続けるのは不自然なため、話題を変えて時間まで埋める。
-RESERVE_QUESTIONS: dict[int, list[str]] = {
-    1: [
-        "その経験を通して、ご自身のどんなところが成長したと思いますか。",
-        "周囲の方からは、どのような人だと言われることが多いですか。",
-    ],
-    2: [
-        "その改善したい点について、いま取り組んでいることはありますか。",
-        "これまでで、自分の力が一番発揮できたと感じた場面を教えてください。",
-    ],
-    3: [
-        "その経験から得たことを、今どのように活かしていますか。",
-        "逆に、うまくいかなかった経験があれば教えてください。",
-    ],
-    4: [
-        "チームの中で、あなたはどのような役割を任されることが多いですか。",
-        "人と協力するうえで、大切にしていることは何ですか。",
-    ],
-}
-
-# 冒頭は簡潔に入る（1名が4回続けて受けるため、毎回の長いあいさつは不自然）
 OPENING_PREFIX = "それでは、"
 # 2問目以降のつなぎ
 SEED_CONNECTOR = "では、"
@@ -1111,6 +1206,9 @@ async def interview_start(req: StartRequest):
 
 async def structured_turn(message: str):
     """準構造化モードの1ターン。シード質問・締めは逐語、追質問のみ LLM。"""
+    _quest = EXPERIMENT["quest_status"] or {}
+    _prev_q = next((m["content"] for m in reversed(SESSION) if m["role"] == "assistant"), "")
+    record_qa(_quest.get("participant_id"), _quest.get("session_number"), _prev_q, message)
     SESSION.append({"role": "user", "content": message})
     decision = decide_next_move()
 
@@ -1323,3 +1421,18 @@ async def text_to_speech(req: TtsRequest):
     })
 
     return Response(content=audio, media_type="audio/wav")
+
+
+# ============================================================
+# Gemini Live による面接の音声経路（/ws/interview/live）
+#   詳細は live_interview.py。旧経路（/api/stt → /api/interview → /api/tts）は比較用に残す。
+# ============================================================
+import live_interview  # noqa: E402
+
+live_interview.attach(app, SimpleNamespace(
+    logger=logger, log_conversation=log_conversation, redact=_redact, ws_authorized=ws_authorized,
+    api_key=GEMINI_API_KEY, model=LIVE_MODEL, voice=LIVE_VOICE, turn_timeout=LIVE_TURN_TIMEOUT_SEC,
+    record_qa=record_qa,
+    closing_text=CLOSING_TEXT, demo_closing_text=DEMO_CLOSING_TEXT,
+    open_lab=OPEN_LAB_MODE, open_lab_sec=OPEN_LAB_DURATION_SEC,
+))

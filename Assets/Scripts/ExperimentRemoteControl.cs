@@ -44,6 +44,9 @@ public class ExperimentRemoteControl : MonoBehaviour
         public float voice_buffer_seconds;    // 受信音声のバッファ量
         public float voice_last_heard_seconds; // 評価者の声を最後に受け取ってからの秒数（-1 は未受信）
         public bool mic_recording;            // 参加者マイクが録音中か
+        public string audio_pipeline;         // live / legacy
+        public string live_state;             // Live 経路の状態
+        public float live_latency_sec;        // A ボタンを離してから面接官の音が出るまで（-1 は未計測）
         public string current_expression;     // 表示中の表情（落ち着いた顔に戻っていれば空）
         public string expression_policy;      // 表情の方針の版（supportive_v1 など）
         public int expression_event_id;       // 表情を適用するたびに増える番号（サーバーが変化を記録する）
@@ -54,6 +57,7 @@ public class ExperimentRemoteControl : MonoBehaviour
         public bool expression_suppressed;    // Low 条件のため無表情にしたか
         public bool expression_resting;       // 反応を保ち終えて落ち着いた顔に戻っているか
         public string avatar_level;           // アバター側で実際に適用されている非言語レベル（High / Low）
+        public float backchannel_chance;      // 相槌の声の確率（-1 は不明）
         public string last_user_text;
         public string last_bot_text;
         public int last_command_id;
@@ -68,6 +72,7 @@ public class ExperimentRemoteControl : MonoBehaviour
         public string participant_id;
         public int group;
         public string label;           // type="expression" のときの表情ラベル
+        public float value;            // type="set_backchannel_chance" のときの確率（0〜1）
     }
 
     [Serializable]
@@ -83,12 +88,16 @@ public class ExperimentRemoteControl : MonoBehaviour
     public HumanVoiceRelay humanVoiceRelay;
     [Tooltip("表情ボタンの適用先")]
     public VrmExpressionApplier expressionApplier;
+    [Tooltip("Gemini Live 経路の面接クライアント")]
+    public LiveInterviewClient liveClient;
 
     [Header("通信")]
     [Tooltip("空なら VoiceInterviewClient.apiBaseUrl を使う")]
     public string apiBaseUrlOverride = "";
     [Tooltip("ポーリング間隔（秒）。表情ボタンの反応速度に直結する")]
     public float pollInterval = 0.25f;
+
+    private NonverbalReactionController _reaction;   // 相槌の確率の変更・報告先（実行時に自動で追加されるため、見つけて使う）
 
     [Header("状態（読み取り専用）")]
     [SerializeField] private bool connected;
@@ -118,6 +127,7 @@ public class ExperimentRemoteControl : MonoBehaviour
         if (voiceClient == null) voiceClient = FindObjectOfType<VoiceInterviewClient>(true);
         if (humanVoiceRelay == null) humanVoiceRelay = FindObjectOfType<HumanVoiceRelay>(true);
         if (expressionApplier == null) expressionApplier = FindObjectOfType<VrmExpressionApplier>(true);
+        if (liveClient == null) liveClient = FindObjectOfType<LiveInterviewClient>(true);
 
         if (conditionManager == null)
         {
@@ -197,7 +207,13 @@ public class ExperimentRemoteControl : MonoBehaviour
                 break;
 
             case "recover_avatar":
-                if (voiceClient == null) result = "無視: VoiceInterviewClient がありません";
+                if (liveClient != null && liveClient.IsActive)
+                {
+                    var before = liveClient.CurrentState;
+                    liveClient.Recover();
+                    result = $"OK: 面接官の発話を止め、回答待ちに戻しました（Live・直前: {before}）";
+                }
+                else if (voiceClient == null) result = "無視: VoiceInterviewClient がありません";
                 else { var before = voiceClient.CurrentState; voiceClient.ForceIdle(); result = $"OK: アバターを待機状態に戻しました（直前: {before}）"; }
                 break;
 
@@ -213,6 +229,14 @@ public class ExperimentRemoteControl : MonoBehaviour
                         result = $"OK: 表情「{applied}」";
                 }
                 break;
+
+            case "set_backchannel_chance":
+            {
+                var reaction = FindObjectOfType<NonverbalReactionController>(true);
+                if (reaction == null) result = "無視: NonverbalReactionController がありません";
+                else { reaction.SetBackchannelChance(cmd.value); result = $"OK: 相槌の確率 {Mathf.RoundToInt(reaction.backchannelChance * 100)}%"; }
+                break;
+            }
 
             case "reset_participant":
                 if (m.IsSessionActive) result = "無視: セッション実行中はリセットできません";
@@ -236,6 +260,7 @@ public class ExperimentRemoteControl : MonoBehaviour
     {
         var m = conditionManager;
         var c = m.CurrentCondition;
+        if (_reaction == null) _reaction = FindObjectOfType<NonverbalReactionController>(true);
         var s = new StatusReport
         {
             device = SystemInfo.deviceModel,
@@ -263,6 +288,9 @@ public class ExperimentRemoteControl : MonoBehaviour
             last_command_result = lastCommandResult,
             current_expression = expressionApplier != null && !expressionApplier.IsResting ? expressionApplier.LastAppliedLabel : "",
             expression_policy = VrmExpressionApplier.ExpressionPolicy,
+            audio_pipeline = m.audioPipeline == ExperimentConditionManager.AudioPipeline.Live ? "live" : "legacy",
+            live_state = liveClient != null ? liveClient.CurrentState.ToString() : "",
+            live_latency_sec = liveClient != null ? liveClient.LastLatencySec : -1f,
             expression_event_id = expressionApplier != null ? expressionApplier.ExpressionEventId : 0,
             expression_source = expressionApplier != null ? expressionApplier.LastSource : "",
             expression_requested = expressionApplier != null ? expressionApplier.LastRequestedLabel : "",
@@ -271,10 +299,18 @@ public class ExperimentRemoteControl : MonoBehaviour
             expression_suppressed = expressionApplier != null && expressionApplier.LastSuppressedByLow,
             expression_resting = expressionApplier == null || expressionApplier.IsResting,
             avatar_level = expressionApplier != null ? expressionApplier.currentLevel.ToString() : "",
+            backchannel_chance = _reaction != null ? _reaction.backchannelChance : -1f,
         };
         if (voiceClient != null)
         {
             s.voice_state = voiceClient.CurrentState.ToString();
+            if (liveClient != null && liveClient.IsActive)
+            {
+                // Live 経路で面接中は、こちらの状態を表示する
+                s.voice_state = liveClient.CurrentState.ToString();
+                s.interview_finished = liveClient.IsFinished;
+                s.last_bot_text = liveClient.LastBotText;
+            }
             s.input_enabled = voiceClient.inputEnabled;
             s.interview_finished = voiceClient.InterviewFinished;
             s.last_user_text = voiceClient.GetLastUserText();

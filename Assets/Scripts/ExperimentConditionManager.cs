@@ -32,6 +32,9 @@ public class ExperimentConditionManager : MonoBehaviour
     /// <summary>実際の制御方式。</summary>
     public enum ControlMode { AutoAll, WoZ }
 
+    /// <summary>面接官の音声経路。セッション開始前に決め、途中で切り替えない。</summary>
+    public enum AudioPipeline { Live, Legacy }
+
     [Serializable]
     public struct Condition
     {
@@ -78,6 +81,8 @@ public class ExperimentConditionManager : MonoBehaviour
     public VoiceInterviewClient voiceClient;
     [Tooltip("人間条件（WoZ）で評価者音声を中継する HumanVoiceRelay")]
     public HumanVoiceRelay humanVoiceRelay;
+    [Tooltip("Gemini Live 経路の面接クライアント（未設定なら自動で追加）")]
+    public LiveInterviewClient liveClient;
 
     [Header("参加者設定")]
     public string participantId = "P01";
@@ -88,6 +93,10 @@ public class ExperimentConditionManager : MonoBehaviour
     [Header("制御方式")]
     [Tooltip("AutoAll: 全条件を同じ自動プログラムで進行し、AI／人間は教示だけ変える（本実験の既定）。\nWoZ: 人間条件は評価者がアバターを通して肉声で話す（旧方式）")]
     public ControlMode controlMode = ControlMode.AutoAll;
+
+    [Header("音声経路")]
+    [Tooltip("Live: 回答中から音声を送り、面接官の声を届いた順に再生する（2026/10/25〜・既定）。\nLegacy: 録音 → STT → 生成 → TTS を順に待つ旧経路（比較用）。\n本実験の途中で切り替えないこと")]
+    public AudioPipeline audioPipeline = AudioPipeline.Live;
 
     [Header("セッション")]
     [Tooltip("1セッションの想定長（秒）。既定 420 = 7分")]
@@ -152,6 +161,22 @@ public class ExperimentConditionManager : MonoBehaviour
             { 'C', new Condition { id = 'C', evaluator = Evaluator.Human, nonverbal = VrmExpressionApplier.NonverbalLevel.High } },
             { 'D', new Condition { id = 'D', evaluator = Evaluator.Human, nonverbal = VrmExpressionApplier.NonverbalLevel.Low  } },
         };
+        EnsureLiveComponents();
+    }
+
+    /// <summary>Live 経路に必要なコンポーネントを、シーンを編集せずに用意する。</summary>
+    private void EnsureLiveComponents()
+    {
+        if (voiceClient == null) voiceClient = FindObjectOfType<VoiceInterviewClient>(true);
+        if (liveClient == null) liveClient = FindObjectOfType<LiveInterviewClient>(true);
+        if (liveClient == null) liveClient = gameObject.AddComponent<LiveInterviewClient>();
+        var player = FindObjectOfType<StreamingPcmPlayer>(true);
+        if (player == null) player = gameObject.AddComponent<StreamingPcmPlayer>();
+        // 再生先は旧経路と同じ VoiceOutput（口パクが監視している AudioSource）
+        if (player.output == null && voiceClient != null) player.output = voiceClient.audioSource;
+        if (liveClient.player == null) liveClient.player = player;
+        if (FindObjectOfType<NonverbalReactionController>(true) == null)
+            gameObject.AddComponent<NonverbalReactionController>();
     }
 
     void Start()
@@ -234,9 +259,10 @@ public class ExperimentConditionManager : MonoBehaviour
         }
         sessionActive = false;
 
-        // 人間条件の音声中継が動いていれば止める
+        // 人間条件の音声中継・Live の面接が動いていれば止める
         if (humanVoiceRelay != null && humanVoiceRelay.IsRelaying)
             humanVoiceRelay.StopRelay();
+        if (liveClient != null) liveClient.StopSession();
 
         string order = CurrentOrder;
         Condition c = _map[order[currentIndex]];
@@ -272,12 +298,20 @@ public class ExperimentConditionManager : MonoBehaviour
             if (human)
             {
                 // WoZ: AI パイプラインは使わないので、サーバーの履歴だけクリアする
+                if (liveClient != null) liveClient.StopSession();
                 voiceClient.ResetInterview();
+            }
+            else if (audioPipeline == AudioPipeline.Live && liveClient != null)
+            {
+                // Live 経路：旧経路の入力を止め（A ボタンの二重録音を防ぐ）、Live で面接を始める。
+                // 質問セットは面接の回（1〜4）で固定。AI／人間のラベルは Live には渡さない。
+                voiceClient.inputEnabled = false;
+                liveClient.StartSession($"{participantId}-{SessionNumber}-{DateTime.UtcNow:HHmmss}", participantId,
+                                        SessionNumber, c.id.ToString(), SessionNumber, sessionSeconds);
             }
             else
             {
-                // AI条件: 面接を開始する。サーバーが「あいさつ＋シード質問1」を返し、
-                // アバターから話し始める。シード質問は面接の回（1〜4）で固定。
+                // 旧経路：サーバーが「あいさつ＋シード質問1」を返し、アバターから話し始める。
                 voiceClient.StartInterview(SessionNumber, sessionSeconds);
             }
         }
@@ -318,19 +352,19 @@ public class ExperimentConditionManager : MonoBehaviour
 
     private static string EvaluatorLabel(Evaluator e) => e == Evaluator.AI ? "AI" : "人間";
 
-    // AutoAll の教示（文案・未確定）。AI／人間で「誰が面接官を制御しているか」だけが異なり、
-    // 評価についての説明は両条件で共通にする（制御主体と評価主体を混同しないため）。
-    // 最終文言は指導教員と確定すること（control_belief_experiment_summary_2026_1020.md 99行目）。
+    // AutoAll の教示。AI／人間で「誰が面接官を制御しているか」の1文だけが異なり、前後は同一。
+    // 文言は指導教員の案（2026/10/20）。評価についての説明は、最初の共通説明で全条件同じに行う
+    // （角薫研究所/資料/interview_script_2026_1020.md の 6・7-2）。文言を変えるときは台本も直すこと。
+    private const string CONTROL_INSTRUCTION_PREFIX = "では、次の面接を始めます。";
     private const string CONTROL_INSTRUCTION_AI =
-        "この回の面接官は、AI（人工知能）によって制御されています。";
+        "これから面接を担当するのは、AIによって制御されるアバター面接官です。";
     private const string CONTROL_INSTRUCTION_HUMAN =
-        "この回の面接官は、別室にいる人によって制御されています。";
-    private const string CONTROL_INSTRUCTION_COMMON =
-        "面接での回答内容や話し方などは、面接の後で評価されます。準備ができたら、右手のAボタンを押して話し始めてください。";
+        "これから面接を担当するのは、別室からアバターを介して面接する人間の面接官です。";
+    private const string CONTROL_INSTRUCTION_SUFFIX = "準備ができたら、右手のAボタンを押して話し始めてください。";
 
     /// <summary>実験者が読み上げる教示。</summary>
     private string InstructionText(Evaluator e) => IsAutoAll
-        ? (e == Evaluator.AI ? CONTROL_INSTRUCTION_AI : CONTROL_INSTRUCTION_HUMAN) + CONTROL_INSTRUCTION_COMMON
+        ? CONTROL_INSTRUCTION_PREFIX + (e == Evaluator.AI ? CONTROL_INSTRUCTION_AI : CONTROL_INSTRUCTION_HUMAN) + CONTROL_INSTRUCTION_SUFFIX
         : WozInstructionText(e);
 
     /// <summary>旧方式（WoZ）の教示。AI/人間で評価主体だけが異なり、他は同一。</summary>
@@ -354,9 +388,9 @@ public class ExperimentConditionManager : MonoBehaviour
             using (var sw = new StreamWriter(path, append: true, new UTF8Encoding(true)))
             {
                 if (isNew)
-                    sw.WriteLine("participant_id,group,order,session_index,condition,label,nonverbal,control_mode,start_utc,end_utc,duration_sec");
+                    sw.WriteLine("participant_id,group,order,session_index,condition,label,nonverbal,control_mode,audio_pipeline,start_utc,end_utc,duration_sec");
                 double dur = (endUtc - startUtc).TotalSeconds;
-                sw.WriteLine($"{participantId},{group},{CurrentOrder},{SessionNumber},{c.id},{c.evaluator},{c.nonverbal},{controlMode},{startUtc:o},{endUtc:o},{dur:F1}");
+                sw.WriteLine($"{participantId},{group},{CurrentOrder},{SessionNumber},{c.id},{c.evaluator},{c.nonverbal},{controlMode},{audioPipeline},{startUtc:o},{endUtc:o},{dur:F1}");
             }
             Debug.Log($"[Experiment] ログ保存: {path}");
         }
@@ -372,7 +406,7 @@ public class ExperimentConditionManager : MonoBehaviour
 #if UNITY_EDITOR
     void OnGUI()
     {
-        if (!showExperimenterPanel) return;
+        if (!showExperimenterPanel || GuiVisibility.Hidden) return;
 
         GUI.skin.label.richText = true; // <b> タグを太字として描画する
 

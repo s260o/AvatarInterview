@@ -39,7 +39,7 @@ public class MRUKDebugVisualizer : MonoBehaviour
 
     void OnGUI()
     {
-        if (!showTextOverlay || !_visible || _log.Count == 0) return;
+        if (!showTextOverlay || !_visible || _log.Count == 0 || GuiVisibility.Hidden) return;
 
         GUIStyle style = new GUIStyle(GUI.skin.box)
         {

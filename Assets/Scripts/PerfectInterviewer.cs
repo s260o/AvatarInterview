@@ -114,6 +114,14 @@ public class PerfectInterviewer : MonoBehaviour
     public int micFrequency = 44100;
     [Tooltip("ON の間はマイク入力を無視する。アバター自身の TTS 音声を拾って頷かないようにするため、\nVoiceInterviewClient が再生中に自動で ON にする")]
     public bool suppressListening = false;
+    [Tooltip("ON の間は、内部のタイマーによる頷きを止める。NonverbalReactionController が\n発話の間に合わせて TriggerNod() を呼ぶ（2026/10/25 以降の方式）")]
+    public bool externalNodControl = false;
+    [Tooltip("ON: 参加者が録音している間（A ボタンを押している間）だけ前傾する。\nOFF: 従来どおりマイクの音量（話している間）で前傾する")]
+    public bool leanWhileAnswering = true;
+
+    // 録音中かどうか（NonverbalReactionController が毎フレーム知らせる）
+    private bool _answering;
+    public void SetAnswering(bool answering) => _answering = answering;
 
     [Header("Runtime (read-only)")]
     [SerializeField] private float lastVolume = 0f;
@@ -309,7 +317,7 @@ public class PerfectInterviewer : MonoBehaviour
             // 聞いている（相手が話している）間に頷く。
             // 間隔は 0.5〜2.0秒の範囲で毎回ランダムに選び、機械的な等間隔を避ける。
             // Low条件（nodEnabled=false）では一切頷かない。
-            if (nodEnabled)
+            if (nodEnabled && !externalNodControl)
             {
                 nodTimer += Time.deltaTime;
                 if (!isNodding && nodTimer >= _currentNodInterval)
@@ -334,6 +342,8 @@ public class PerfectInterviewer : MonoBehaviour
 
     public void TriggerNod()
     {
+        // Low 条件（nodEnabled=false）では、どこから呼ばれても頷かない
+        if (!nodEnabled) return;
         if (!isNodding)
         {
             nodTimer = 0f;
@@ -352,7 +362,8 @@ public class PerfectInterviewer : MonoBehaviour
         // ------------------------------------------------
         if (spineBone != null)
         {
-            float targetLean = (enableLeaning && isTalking) ? leanAngle : 0f;
+            bool leanNow = leanWhileAnswering ? _answering : isTalking;
+            float targetLean = (enableLeaning && leanNow) ? leanAngle : 0f;
             currentLean = Mathf.Lerp(currentLean, targetLean, Time.deltaTime * leanSpeed);
             spineBone.localRotation = initialSpineRotation * Quaternion.Euler(currentLean, 0, 0);
         }

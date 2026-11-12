@@ -4604,8 +4604,11 @@ MonoBehaviour:
   emotionManager: {fileID: 0}
   voiceClient: {fileID: 731873608}
   humanVoiceRelay: {fileID: 731873610}
+  liveClient: {fileID: 0}
   participantId: P01
   group: 1
+  controlMode: 0
+  audioPipeline: 0
   sessionSeconds: 420
   autoEndOnTimeUp: 0
   showExperimenterPanel: 1
@@ -6068,6 +6071,8 @@ MonoBehaviour:
   micBufferSeconds: 60
   micFrequency: 44100
   suppressListening: 0
+  externalNodControl: 0
+  leanWhileAnswering: 1
   lastVolume: 0
   smoothedVolume: 0
   lastVoiceTime: -999
@@ -6127,12 +6132,17 @@ MonoBehaviour:
   autoDemoInterval: 2
   currentLevel: 1
   expressionIntensityHigh: 1
+  lowAngry: 0.59
+  lowSorrow: 0
+  lowNeutral: 0
   reactionHoldMin: 2.5
   reactionHoldMax: 5
   restingRelaxed: 0.15
   weightJitter: 0.15
+  smileRelaxed: 1
+  smileHappy: 0.25
   blinkInHigh: 1
-  blinkInLow: 1
+  blinkInLow: 0
   blinkIntervalMin: 2
   blinkIntervalMax: 6
   doubleBlinkChance: 0.12

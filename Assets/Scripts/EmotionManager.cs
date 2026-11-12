@@ -55,6 +55,14 @@ public class VrmExpressionApplier : MonoBehaviour
     public float expressionIntensityHigh = 1.0f;
     // Low条件は報告書の定義どおり常に無表情。設定値で変わらないようコードで固定する。
 
+    [Header("Low条件の表情（常に一定・反応しない）")]
+    [Tooltip("Low 条件で常に保つ「怒り」の強さ。素の顔がやや笑って見えるため、少し硬い表情にする")]
+    [Range(0f, 1f)] public float lowAngry = 0.3f;
+    [Tooltip("Low 条件で常に保つ「悲しみ」の強さ（眉を下げたいときに少し足す）")]
+    [Range(0f, 1f)] public float lowSorrow = 0.0f;
+    [Tooltip("Low 条件で常に保つ「中立」表情の強さ（モデルに中立表情がある場合）")]
+    [Range(0f, 1f)] public float lowNeutral = 0.0f;
+
     [Header("High条件の人間らしさ")]
     [Tooltip("反応の表情を保つ時間（秒）の範囲。過ぎたら落ち着いた表情へ戻る（人は同じ表情を長く保たない）")]
     public float reactionHoldMin = 2.5f;
@@ -65,6 +73,10 @@ public class VrmExpressionApplier : MonoBehaviour
     [Tooltip("同じラベルでも毎回少しだけ強さを揺らす割合（毎回まったく同じ顔になるのを避ける）")]
     [Range(0f, 0.4f)]
     public float weightJitter = 0.15f;
+    [Tooltip("「穏やかな笑顔」の relaxed（口を閉じたまま目元と口角が和らぐ）の強さ。笑顔の強さは主にこちらで決める")]
+    [Range(0f, 1f)] public float smileRelaxed = 0.95f;
+    [Tooltip("「穏やかな笑顔」の happy の強さ。このモデルでは口が開くため、ごく弱くする")]
+    [Range(0f, 1f)] public float smileHappy = 0.1f;
 
     [Header("まばたき（自動）")]
     [Tooltip("生理的な動作として両条件で同じように入れるのが既定（非言語条件の操作には含めない）")]
@@ -112,7 +124,8 @@ public class VrmExpressionApplier : MonoBehaviour
     // 表情の方針の版（Server/main.py の EXPRESSION_POLICY_VERSION と一致させる）
     //   supportive_v1: High を「支持的で、発話に適切に反応する傾聴行動」と定義。
     //   評価・賞賛・批判に見える表情は実験中に出さない。
-    public const string ExpressionPolicy = "supportive_v1";
+    //   supportive_v2（2026/10/27）: High は頷きと同時・面接官の発話中に笑顔。Low は常にやや硬い表情（反応しない）。
+    public const string ExpressionPolicy = "supportive_v2";
 
     // 実験中に出してよい表情。Server/main.py の EXPRESSION_LABELS と完全に一致させること
     private static readonly string[] _labels =
@@ -254,8 +267,9 @@ public class VrmExpressionApplier : MonoBehaviour
                 Set(FaceKey.Fun, 0.10f);
                 break;
             case "穏やかな笑顔":
-                Set(FaceKey.Fun, 0.70f);
-                Set(FaceKey.Joy, 0.20f);
+                // 頷き・面接官の発話中に出す笑顔。はっきり笑顔とわかる強さにする（2026/10/27）
+                Set(FaceKey.Fun, smileRelaxed);
+                Set(FaceKey.Joy, smileHappy);
                 break;
 
             // ── 関心・共感 ──
@@ -304,6 +318,35 @@ public class VrmExpressionApplier : MonoBehaviour
         return resolved;
     }
 
+    /// <summary>
+    /// 参加者の発話中の短い反応（NonverbalReactionController から呼ぶ）。
+    /// ApplyLabel と同じ入口・許可一覧・Low 抑制を通し、保持時間だけを短くする。
+    /// </summary>
+    /// <summary>
+    /// 表情を、EndSustained() が呼ばれるまで保つ（面接官が話している間の笑顔など）。
+    /// 入口・許可一覧・Low 抑制は ApplyLabel と同じ。
+    /// </summary>
+    public string BeginSustained(string label, string source = "speaking")
+    {
+        string applied = ApplyLabel(label, source);
+        if (!string.IsNullOrEmpty(applied)) _reactionEnd = float.MaxValue;
+        return applied;
+    }
+
+    /// <summary>BeginSustained で保っていた表情を、holdSeconds 秒保ってから落ち着いた顔へ戻す。</summary>
+    public void EndSustained(float holdSeconds = 0f)
+    {
+        if (!_resting) _reactionEnd = Time.time + Mathf.Max(0f, holdSeconds);
+    }
+
+    public string ApplyReaction(string label, float holdSeconds, string source = "reaction")
+    {
+        string applied = ApplyLabel(label, source);
+        if (!string.IsNullOrEmpty(applied))
+            _reactionEnd = Time.time + Mathf.Max(0.1f, holdSeconds);
+        return applied;
+    }
+
     /// <summary>落ち着いた表情（ほぼ素の顔に、ごく軽い relaxed）へ戻す。</summary>
     private void SetResting()
     {
@@ -330,6 +373,17 @@ public class VrmExpressionApplier : MonoBehaviour
     /// 表示中の表情の重みを、目標値に向けて少しずつ近づける（毎フレーム呼ぶ）。
     /// transitionSeconds でほぼ（約99%）目標に届く指数カーブで、動き出しが速く最後はゆっくり落ち着く。
     /// </summary>
+    private float LowBaseline(FaceKey key)
+    {
+        switch (key)
+        {
+            case FaceKey.Angry: return lowAngry;
+            case FaceKey.Sorrow: return lowSorrow;
+            case FaceKey.Neutral: return lowNeutral;
+            default: return 0f;
+        }
+    }
+
     private void UpdateExpressionTransition(bool snap = false)
     {
         if (!_transitioning || !Face.IsValid) return;
@@ -341,7 +395,10 @@ public class VrmExpressionApplier : MonoBehaviour
         bool done = true;
         for (int i = 0; i < EmotionKeys.Length; i++)
         {
-            float target = Mathf.Clamp01(_baseWeights[i] * _expressionIntensity);
+            // Low は反応の表情を出さず、常に一定のやや硬い表情を保つ
+            float target = currentLevel == NonverbalLevel.Low
+                ? LowBaseline(EmotionKeys[i])
+                : Mathf.Clamp01(_baseWeights[i] * _expressionIntensity);
             float next = Mathf.Lerp(_currentWeights[i], target, k);
             if (Mathf.Abs(next - target) < 0.002f) next = target;
             else done = false;
@@ -532,7 +589,7 @@ public class VrmExpressionApplier : MonoBehaviour
 #if UNITY_EDITOR
     void OnGUI()
     {
-        if (!enableTestGUI) return;
+        if (!enableTestGUI || GuiVisibility.Hidden) return;
 
         const int w = 420;
         const int h = 800;
