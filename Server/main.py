@@ -463,6 +463,11 @@ import polar_recorder  # noqa: E402
 
 POLAR = polar_recorder.PolarRecorder(LOG_DIR, logger, SYNC.emit, enabled=not OPEN_LAB_MODE)
 
+# 視線の当たり先（Quest の GazeTargetLogger から届く）。logs/gaze/ に保存。詳細は gaze_logger.py
+import gaze_logger  # noqa: E402
+
+GAZE = gaze_logger.GazeLogger(LOG_DIR, logger, SYNC.emit, enabled=not OPEN_LAB_MODE)
+
 
 @app.on_event("startup")
 async def _start_sync():
@@ -472,6 +477,7 @@ async def _start_sync():
 @app.on_event("shutdown")
 async def _stop_sync():
     await POLAR.shutdown()   # 記録中なら止めて保存してから
+    GAZE.shutdown()
     await SYNC.stop()
 
 
@@ -764,6 +770,7 @@ async def experiment_status():
         },
         "neon": SYNC.status(),
         "polar": POLAR.status(),
+        "gaze": GAZE.status(),
     }
 
 
@@ -806,6 +813,33 @@ async def experiment_polar(cmd: PolarCommand):
         logger.warning("POLAR command %s failed: %s", cmd.action, e)
         raise HTTPException(status_code=409, detail=f"{e}")
     raise HTTPException(status_code=400, detail=f"未知の操作です: {cmd.action}")
+
+
+@app.get("/api/time")
+async def server_time():
+    """Quest がこの PC との時計のずれを測るための現在時刻（UTC・ナノ秒とミリ秒）。
+    往復時間が最も短かった測定を使い、ずれ = サーバー時刻 −（送信時刻 + 受信時刻）/ 2 とする（GazeTargetLogger.cs）。"""
+    ns = time.time_ns()
+    return {"server_unix_ns": ns, "server_unix_ms": ns / 1e6}
+
+
+class GazeBatch(BaseModel):
+    participant_id: str | None = None
+    device: str | None = None
+    clock_offset_ms: float | None = None
+    clock_rtt_ms: float | None = None
+    rows: list[dict] = []
+
+
+@app.post("/api/gaze/batch")
+async def gaze_batch(batch: GazeBatch):
+    """Quest から視線の当たり先をまとめて受け取り、logs/gaze/ の CSV に追記する。"""
+    if OPEN_LAB_MODE:
+        return {"status": "ignored", "rows": 0}
+    pid = (batch.participant_id or "").strip() or (EXPERIMENT["quest_status"] or {}).get("participant_id")
+    n = await asyncio.to_thread(GAZE.write_batch, pid, batch.device or "", batch.rows,
+                                batch.clock_offset_ms, batch.clock_rtt_ms)
+    return {"status": "ok", "rows": n}
 
 
 class NeonCommand(BaseModel):

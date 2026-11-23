@@ -272,6 +272,20 @@
     </p>
   </section>
 
+  <!-- 視線の当たり先（Quest の GazeTargetLogger） -->
+  <section class="card wide" id="gazeCard">
+    <h2>視線の当たり先（アバターの注視）</h2>
+    <ul class="status-list" style="margin:0 0 10px">
+      <li><span class="dot" id="dotGazeRecv"></span><span id="txtGazeRecv">-</span></li>
+      <li><span class="dot" id="dotGazeShare"></span><span id="txtGazeShare">-</span></li>
+    </ul>
+    <p class="muted" style="margin:6px 0 0; font-size:13px">
+      Quest が Neon の視線を受け取り、アバターの目・顔・体・それ以外のどこを見ていたかを毎フレーム送ってきます。操作は不要です（アプリの起動中は常に記録）。
+      ファイルはサーバーの logs/gaze/gaze_参加者ID_日時.csv に保存されます（参加者IDが変わると新しいファイル）。
+      時刻は Quest の時計をこの PC の時計に換算したもので、sync_events・Polar H10 と同じ時計です。
+    </p>
+  </section>
+
   <!-- 相槌の確率 -->
   <section class="card wide">
     <h2>相槌の声の確率（High 条件のみ）</h2>
@@ -517,6 +531,7 @@ function render(st) {
   if (neonAlert) alerts.push(neonAlert);
   const polarAlert = renderPolar(st.polar || {}, active);
   if (polarAlert) alerts.push(polarAlert);
+  renderGaze(st.gaze || {});
 
   $("alert").hidden = alerts.length === 0;
   $("alert").innerHTML = alerts.map((a) => `<div>${a}</div>`).join("");
@@ -567,6 +582,28 @@ async function sendMarker(name, label) {
 $("btnMarkBaseStart").onclick = () => sendMarker("baseline_start", "安静ベースライン開始");
 $("btnMarkBaseEnd").onclick = () => sendMarker("baseline_end", "安静ベースライン終了");
 $("btnMarkNote").onclick = () => sendMarker("note", "メモ");
+
+// ── 視線の当たり先 ──
+function renderGaze(g) {
+  if (!g.enabled) {
+    setStatus("dotGazeRecv", "txtGazeRecv", "", "記録無効（オープンラボモード）");
+    setStatus("dotGazeShare", "txtGazeShare", "", "-");
+    return;
+  }
+  const off = g.clock_offset_ms == null ? "-" : `${Math.round(g.clock_offset_ms)}ms`;
+  const rtt = g.clock_rtt_ms == null ? "-" : `${Math.round(g.clock_rtt_ms)}ms`;
+  setStatus("dotGazeRecv", "txtGazeRecv", g.receiving ? "ok" : (g.rows_total ? "warn" : ""),
+    g.receiving
+      ? `受信中: ${g.file}（${(g.rows_total || 0).toLocaleString()} 行・Quest との時計のずれ ${off}・往復 ${rtt}）`
+      : g.rows_total ? `受信が止まっています（最後の受信から ${g.last_data_age_sec ?? "-"} 秒）。Quest のアプリと NeonXR を確認してください`
+      : "まだ届いていません（NeonXR を置いたアプリが Quest で動いていると届きます）");
+  const s = g.recent_share || {};
+  const pct = (k) => `${Math.round((s[k] || 0) * 100)}%`;
+  setStatus("dotGazeShare", "txtGazeShare", g.receiving && (s.invalid || 0) < 0.5 ? "ok" : (g.receiving ? "warn" : ""),
+    g.recent_rows
+      ? `直近10秒: 目 ${pct("eyes")}・顔 ${pct("face")}・体 ${pct("body")}・それ以外 ${pct("other")}・何も当たらない ${pct("none")}・視線なし ${pct("invalid")}`
+      : "直近10秒: -");
+}
 
 // ── Polar H10 ──
 let polarBusy = false;
