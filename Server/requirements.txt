@@ -3,3 +3,7 @@ uvicorn[standard]
 google-genai>=2.21.0,<3
 python-dotenv
 python-multipart
+# Pupil Neon への時刻の印（NEON_ENABLED=1 のときだけ使う。sync_events.py）
+pupil-labs-realtime-api>=1.1.0
+# Polar H10 の記録（POLAR_ENABLED=1 のときだけ使う。polar/record_ecg.py）
+polar-python==1.1.1

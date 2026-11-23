@@ -44,6 +44,7 @@ class InterviewFlow:
     closing_margin_sec: float = 25.0
     seed_prefix_first: str = "それでは、"
     seed_prefix: str = "では、"
+    intro_text: str = ""         # 最初の質問の前に読む文（練習面接の操作説明。本番では空）
     clock: Callable[[], float] = time.monotonic
 
     # 進行状態
@@ -64,6 +65,8 @@ class InterviewFlow:
         if kind == "seed":
             prefix = self.seed_prefix_first if topic_index == 0 else self.seed_prefix
             text = prefix + q["text"]
+            if topic_index == 0 and self.intro_text:
+                text = self.intro_text + text
         elif kind == "closing":
             text = self.closing_text
         else:

@@ -104,12 +104,19 @@ public class ExperimentConditionManager : MonoBehaviour
     [Tooltip("予定時間に達したら自動でセッションを終了する。既定 false（回答の途中切りを避け、実験者が手動終了）")]
     public bool autoEndOnTimeUp = false;
 
+    [Header("練習面接（本番前・2026/11/19 追加）")]
+    [Tooltip("練習面接の非言語レベル。AI／人間の教示はしない。\n【要確定】どちらのレベルで練習するかは指導教員と決める（全参加者で同じにする）")]
+    public VrmExpressionApplier.NonverbalLevel practiceNonverbal = VrmExpressionApplier.NonverbalLevel.Low;
+    [Tooltip("練習面接の想定長（秒）。面接官の操作説明＋質問1問・追質問は最大1回（Server/interview_questions.json の practice）")]
+    public float practiceSeconds = 140f;
+
     [Header("操作パネル（Editor のみ表示）")]
     public bool showExperimenterPanel = true;
 
     [Header("状態（読み取り専用）")]
     [SerializeField] private int currentIndex = -1;    // 0..3。-1 は未開始
     [SerializeField] private bool sessionActive = false;
+    [SerializeField] private bool practiceActive = false; // 練習面接中（sessionActive も true になる）
     [SerializeField] private string currentConditionId = "-";
 
     private float _sessionEndTime;
@@ -119,6 +126,10 @@ public class ExperimentConditionManager : MonoBehaviour
     // ── 公開アクセサ ──
     public int SessionNumber => currentIndex + 1;               // 1..4
     public bool IsSessionActive => sessionActive;
+    /// <summary>練習面接中か（本番のセッション番号・条件は進めない）。</summary>
+    public bool IsPracticeActive => practiceActive;
+    /// <summary>練習面接の前に実験者が読み上げる教示（AI／人間には触れない）。</summary>
+    public string PracticeInstruction => PRACTICE_INSTRUCTION;
     public string CurrentOrder => ORDERS[Mathf.Clamp(group, 1, 4) - 1];
     public float RemainingSeconds => sessionActive ? Mathf.Max(0f, _sessionEndTime - Time.time) : 0f;
     public int SessionCount => CurrentOrder.Length;
@@ -127,6 +138,11 @@ public class ExperimentConditionManager : MonoBehaviour
     public Condition? CurrentCondition =>
         (_map != null && currentIndex >= 0 && currentIndex < CurrentOrder.Length)
             ? _map[CurrentOrder[currentIndex]] : (Condition?)null;
+    /// <summary>次に［次のセッション開始］で始まる条件。全セッション完了後は null。
+    /// 教示は開始ボタンの前に口頭で読むため、実験者ページに先に出す。</summary>
+    public Condition? NextCondition =>
+        (_map != null && !sessionActive && currentIndex + 1 < CurrentOrder.Length)
+            ? _map[CurrentOrder[currentIndex + 1]] : (Condition?)null;
     public static string EvaluatorDisplayName(Evaluator e) => EvaluatorLabel(e);
     public string InstructionFor(Evaluator e) => InstructionText(e);
     public bool IsAutoAll => controlMode == ControlMode.AutoAll;
@@ -191,7 +207,9 @@ public class ExperimentConditionManager : MonoBehaviour
         if (sessionActive && !_timeUpNotified && Time.time >= _sessionEndTime)
         {
             _timeUpNotified = true;
-            Debug.Log("[Experiment] 予定時間（約7分）に到達しました。区切りの良いところでセッションを終了してください。");
+            Debug.Log(practiceActive
+                ? "[Experiment] 練習面接の予定時間に到達しました。区切りの良いところで練習を終了してください。"
+                : "[Experiment] 予定時間（約7分）に到達しました。区切りの良いところでセッションを終了してください。");
             if (autoEndOnTimeUp) EndSession();
         }
     }
@@ -204,6 +222,7 @@ public class ExperimentConditionManager : MonoBehaviour
     public void ResetParticipant()
     {
         sessionActive = false;
+        practiceActive = false;
         currentIndex = -1;
         currentConditionId = "-";
         Debug.Log($"[Experiment] 参加者 {participantId}（群{group}・順 {CurrentOrder}）で初期化しました。");
@@ -249,6 +268,43 @@ public class ExperimentConditionManager : MonoBehaviour
         }
     }
 
+    /// <summary>
+    /// 本番前の練習面接を開始する（Live 経路のみ）。本番のセッション番号・条件は進めない。
+    /// 質問は練習用の1問（サーバーの question_set=0）、AI／人間の教示はしない。回答は総評に含めない。
+    /// </summary>
+    public bool StartPractice()
+    {
+        if (sessionActive)
+        {
+            Debug.LogWarning("[Experiment] 実行中のセッションがあります。先に終了してください。");
+            return false;
+        }
+        if (audioPipeline != AudioPipeline.Live || voiceClient == null || liveClient == null)
+        {
+            Debug.LogWarning("[Experiment] 練習面接は Live 経路でのみ使えます。");
+            return false;
+        }
+
+        if (emotionManager == null) emotionManager = FindObjectOfType<VrmExpressionApplier>(true);
+        if (emotionManager != null) emotionManager.ApplyPreset(practiceNonverbal, applyToOthers: true);
+        else Debug.LogError("[Experiment] VrmExpressionApplier が見つからないため非言語プリセットを適用できません。");
+
+        // 人間の音声中継は使わない。旧経路の入力を止め、Live で練習用の質問セット（0）を始める
+        if (humanVoiceRelay != null) humanVoiceRelay.StopRelay();
+        voiceClient.inputEnabled = false;
+        liveClient.StartSession($"{participantId}-practice-{DateTime.UtcNow:HHmmss}", participantId,
+                                0, PRACTICE_CONDITION_ID, 0, practiceSeconds);
+
+        _sessionStartUtc = DateTime.UtcNow;
+        _sessionEndTime = Time.time + practiceSeconds;
+        _timeUpNotified = false;
+        practiceActive = true;
+        sessionActive = true;
+        Debug.Log($"[Experiment] ▶ 練習面接を開始（非言語={practiceNonverbal}・約{practiceSeconds:0}秒）。本番の回数には数えません。");
+        Debug.Log($"[Experiment] ★実験者が読み上げる教示: 「{PRACTICE_INSTRUCTION}」");
+        return true;
+    }
+
     /// <summary>現在のセッションを終了し、ログを記録する。</summary>
     public void EndSession()
     {
@@ -258,6 +314,15 @@ public class ExperimentConditionManager : MonoBehaviour
             return;
         }
         sessionActive = false;
+
+        if (practiceActive)
+        {
+            practiceActive = false;
+            if (liveClient != null) liveClient.StopSession();
+            LogRow(0, PRACTICE_CONDITION_ID, "-", practiceNonverbal.ToString(), _sessionStartUtc, DateTime.UtcNow);
+            Debug.Log("[Experiment] ■ 練習面接を終了しました。");
+            return;
+        }
 
         // 人間条件の音声中継・Live の面接が動いていれば止める
         if (humanVoiceRelay != null && humanVoiceRelay.IsRelaying)
@@ -362,6 +427,11 @@ public class ExperimentConditionManager : MonoBehaviour
         "これから面接を担当するのは、別室からアバターを介して面接する人間の面接官です。";
     private const string CONTROL_INSTRUCTION_SUFFIX = "準備ができたら、右手のAボタンを押して話し始めてください。";
 
+    // 練習面接（本番前）。AI／人間には触れず、操作と「評価しない」ことだけを伝える。台本の 6 と合わせること
+    private const string PRACTICE_CONDITION_ID = "P";
+    private const string PRACTICE_INSTRUCTION =
+        "まず、操作に慣れるための練習を1回行います。最初に面接官から操作の説明がありますので、そのとおりに答えてみてください。練習の回答は評価には含めません。";
+
     /// <summary>実験者が読み上げる教示。</summary>
     private string InstructionText(Evaluator e) => IsAutoAll
         ? CONTROL_INSTRUCTION_PREFIX + (e == Evaluator.AI ? CONTROL_INSTRUCTION_AI : CONTROL_INSTRUCTION_HUMAN) + CONTROL_INSTRUCTION_SUFFIX
@@ -376,7 +446,11 @@ public class ExperimentConditionManager : MonoBehaviour
     // ログ（CSV）
     // ============================================================
 
-    private void LogSession(Condition c, DateTime startUtc, DateTime endUtc)
+    private void LogSession(Condition c, DateTime startUtc, DateTime endUtc) =>
+        LogRow(SessionNumber, c.id.ToString(), c.evaluator.ToString(), c.nonverbal.ToString(), startUtc, endUtc);
+
+    /// <summary>CSV に1行書く。練習面接は session_index=0・condition=P。</summary>
+    private void LogRow(int sessionIndex, string conditionId, string label, string nonverbal, DateTime startUtc, DateTime endUtc)
     {
         try
         {
@@ -390,7 +464,7 @@ public class ExperimentConditionManager : MonoBehaviour
                 if (isNew)
                     sw.WriteLine("participant_id,group,order,session_index,condition,label,nonverbal,control_mode,audio_pipeline,start_utc,end_utc,duration_sec");
                 double dur = (endUtc - startUtc).TotalSeconds;
-                sw.WriteLine($"{participantId},{group},{CurrentOrder},{SessionNumber},{c.id},{c.evaluator},{c.nonverbal},{controlMode},{audioPipeline},{startUtc:o},{endUtc:o},{dur:F1}");
+                sw.WriteLine($"{participantId},{group},{CurrentOrder},{sessionIndex},{conditionId},{label},{nonverbal},{controlMode},{audioPipeline},{startUtc:o},{endUtc:o},{dur:F1}");
             }
             Debug.Log($"[Experiment] ログ保存: {path}");
         }
@@ -465,8 +539,10 @@ public class ExperimentConditionManager : MonoBehaviour
         GUILayout.EndHorizontal();
 
         GUILayout.BeginHorizontal();
+        if (!sessionActive && GUILayout.Button("練習面接")) StartPractice();
         if (GUILayout.Button("参加者リセット")) ResetParticipant();
         GUILayout.EndHorizontal();
+        if (practiceActive) GUILayout.Label("<b>練習面接中</b>（本番の回数に数えない）");
 
         GUILayout.EndArea();
     }

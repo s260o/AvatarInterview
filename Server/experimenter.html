@@ -99,6 +99,10 @@
       <button class="danger" id="btnEnd">セッション終了</button>
     </div>
     <div class="row" style="margin-top:10px">
+      <button id="btnPractice">練習面接を開始</button>
+      <span class="muted" style="font-size:13px">本番前に1回（約2分・1問）。本番の回数には数えず、総評にも含めません。AI／人間の教示はしません</span>
+    </div>
+    <div class="row" style="margin-top:10px">
       <button id="btnRecover">アバター復旧</button>
       <span class="muted" style="font-size:13px">読み上げや録音が止まって固まったときに、アバターを待機状態へ戻します</span>
     </div>
@@ -125,8 +129,8 @@
 
   <!-- 教示 -->
   <section class="card wide">
-    <h2>読み上げる教示</h2>
-    <p class="instruction" id="instruction">セッションを開始すると表示されます。</p>
+    <h2 id="instrTitle">読み上げる教示</h2>
+    <p class="instruction" id="instruction">Quest からの報告待ち</p>
   </section>
 
   <!-- 人間条件のシード質問 -->
@@ -211,6 +215,61 @@
       <button id="btnReset">進行リセット</button>
     </div>
     <p class="muted" style="margin:8px 0 0; font-size:13px">群で提示順が決まります（1: ABDC / 2: BCAD / 3: CDBA / 4: DACB）。セッション実行中は変更できません。</p>
+  </section>
+
+  <!-- 手動の時刻の印 -->
+  <section class="card wide">
+    <h2>時刻の印（手動）</h2>
+    <div class="row">
+      <button id="btnMarkBaseStart">安静ベースライン開始</button>
+      <button id="btnMarkBaseEnd">安静ベースライン終了</button>
+      <input id="markNote" placeholder="メモ（例: 参加者が咳をした）" style="width:18em">
+      <button id="btnMarkNote">メモの印を付ける</button>
+      <span id="markState" class="muted"></span>
+    </div>
+    <p class="muted" style="margin:8px 0 0; font-size:13px">押した時刻が logs/sync_events_日付.jsonl に PC の時刻（UTC）で残ります（Neon 録画中なら Neon にも入ります）。面接の開始・発話・回答の時刻は自動で記録されるので、ここでは押す必要はありません。</p>
+  </section>
+
+  <!-- Polar H10（心電） -->
+  <section class="card wide" id="polarCard">
+    <h2>心電（Polar H10）</h2>
+    <ul class="status-list" style="margin:0 0 10px">
+      <li><span class="dot" id="dotPolarState"></span><span id="txtPolarState">-</span></li>
+      <li><span class="dot" id="dotPolarData"></span><span id="txtPolarData">-</span></li>
+    </ul>
+    <div class="row">
+      <button id="btnPolarStart">心電の記録開始</button>
+      <button id="btnPolarStop">心電の記録停止</button>
+    </div>
+    <pre id="polarOut" class="muted" style="margin:8px 0 0; font-size:12px; white-space:pre-wrap" hidden></pre>
+    <p class="muted" style="margin:6px 0 0; font-size:13px">
+      参加者ごとに、センサーを装着して安静をとる前に記録を開始し、全セッションの後に停止します（1参加者1ファイル）。
+      ファイルはサーバーの logs/polar/ecg_参加者ID_日時.csv に保存されます。参加者IDは「参加者設定」の現在のIDを使います。
+      接続には十数秒かかることがあります。「受信中」になったことを確認してから次に進んでください。
+    </p>
+  </section>
+
+  <!-- Pupil Neon（視線計測）・時刻合わせ -->
+  <section class="card wide" id="neonCard">
+    <h2>視線計測（Pupil Neon）・時刻合わせ</h2>
+    <ul class="status-list" style="margin:0 0 10px">
+      <li><span class="dot" id="dotNeonConn"></span><span id="txtNeonConn">-</span></li>
+      <li><span class="dot" id="dotNeonRec"></span><span id="txtNeonRec">-</span></li>
+      <li><span class="dot" id="dotNeonSync"></span><span id="txtNeonSync">-</span></li>
+    </ul>
+    <div class="row">
+      <button id="btnNeonRecStart">Neon 録画開始</button>
+      <button id="btnNeonRecStop">Neon 録画停止</button>
+      <button id="btnNeonTest">テスト用の印を送る</button>
+      <button id="btnNeonOffset">時計のずれを測り直す</button>
+      <button id="btnNeonConnect">再接続</button>
+    </div>
+    <p class="muted" id="neonEvents" style="margin:8px 0 0; font-size:13px"></p>
+    <p class="muted" style="margin:6px 0 0; font-size:13px">
+      参加者ごとに、最初のセッションの前に録画を開始し、全セッションの後に停止します（1参加者1録画）。
+      Neon の印（イベント）は<b>録画中しか保存されません</b>。セッション開始・面接官の発話の開始と終了・回答の開始と終了などの時刻は、
+      Neon の有無にかかわらずサーバーの logs/sync_events_日付.jsonl に PC の時刻（UTC）で残ります（Polar H10 の記録と同じ時計）。
+    </p>
   </section>
 
   <!-- 相槌の確率 -->
@@ -299,6 +358,7 @@ function confirmTwice(btn, label, action) {
 }
 
 $("btnStart").onclick = () => send("start_next");
+$("btnPractice").onclick = () => send("start_practice");
 $("btnEnd").onclick = (e) => confirmTwice(e.currentTarget, "セッション終了", () => send("end_session"));
 $("btnSet").onclick = () => {
   const participant_id = $("pid").value.trim();
@@ -331,7 +391,9 @@ function render(st) {
     const cls = i === idx ? "current" : i < idx || (i === idx && !active) ? "done" : "";
     return `<span class="${cls}">${c}</span>`;
   }).join("");
+  const practice = !!q.practice_active;
   $("sessionText").textContent = !quest ? "Quest からの報告待ち"
+    : practice ? "練習面接（実行中）— 本番の回数には数えません"
     : q.session_number > 0
       ? `セッション ${q.session_number} / ${q.session_count}${active ? "（実行中）" : "（終了）"}${q.all_sessions_done ? " — 全セッション完了" : ""}`
       : "未開始";
@@ -339,6 +401,8 @@ function render(st) {
   $("btnStart").disabled = !connected || active || q.all_sessions_done;
   $("btnStart").textContent = q.session_number > 0 ? "次のセッション開始" : "最初のセッション開始";
   $("btnEnd").disabled = !connected || !active;
+  if (!$("btnEnd").dataset.armed) $("btnEnd").textContent = practice ? "練習を終了" : "セッション終了";
+  $("btnPractice").disabled = !connected || active;
   $("btnSet").disabled = !connected || active;
   $("btnReset").disabled = !connected || active;
   $("btnRecover").disabled = !connected;
@@ -384,7 +448,17 @@ function render(st) {
   $("remain").textContent = active ? fmtTime(q.remaining_seconds) : "--:--";
   $("remain").classList.toggle("over", active && q.remaining_seconds <= 0);
 
-  $("instruction").textContent = q.instruction || "セッションを開始すると表示されます。";
+  // 教示は［次のセッション開始］の前に口頭で読む。セッションの間は「次の回」の教示を出す
+  if (active) {
+    $("instrTitle").textContent = practice ? "読み上げる教示（練習面接）" : "この回の教示（読み上げ済みのはず）";
+    $("instruction").textContent = q.instruction || "-";
+  } else if (q.next_instruction) {
+    $("instrTitle").textContent = `次の回（${(q.session_number || 0) + 1}回目・条件 ${q.next_condition_id}・${q.next_evaluator}と説明）の前に読み上げる教示 → 読み終えてから［次のセッション開始］`;
+    $("instruction").textContent = q.next_instruction;
+  } else {
+    $("instrTitle").textContent = "読み上げる教示";
+    $("instruction").textContent = quest ? "全セッションが完了しました。" : "Quest からの報告待ち";
+  }
   const seeds = q.seed_questions || [];
   $("seedCard").hidden = !(wozHuman && seeds.length);
   $("seeds").innerHTML = seeds.map((s) => `<li>${s.replace(/</g, "&lt;")}</li>`).join("");
@@ -439,6 +513,11 @@ function render(st) {
   if (dbgItems.length)
     alerts.push(`デバッグ設定が有効です（${dbgItems.join("・")}）。本番の前に、下の「デバッグ」で解除してください。`);
 
+  const neonAlert = renderNeon(st.neon || {}, active);
+  if (neonAlert) alerts.push(neonAlert);
+  const polarAlert = renderPolar(st.polar || {}, active);
+  if (polarAlert) alerts.push(polarAlert);
+
   $("alert").hidden = alerts.length === 0;
   $("alert").innerHTML = alerts.map((a) => `<div>${a}</div>`).join("");
 
@@ -466,6 +545,147 @@ function render(st) {
     log(`Quest 実行 #${q.last_command_id}: ${q.last_command_result}`);
   }
 }
+
+// ── 手動の時刻の印 ──
+async function sendMarker(name, label) {
+  const note = name === "note" ? $("markNote").value.trim() : "";
+  if (name === "note" && !note) { showMsg("メモを入力してください。", true); return; }
+  try {
+    const res = await fetch("/api/experiment/marker", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, note }),
+    });
+    const body = await res.json();
+    if (!res.ok) throw new Error(body.detail || res.statusText);
+    const t = new Date(body.pc_utc).toLocaleTimeString("ja-JP");
+    $("markState").textContent = `${label}: ${t}`;
+    log(`印: ${label}${note ? `（${note}）` : ""} ${t}`);
+    if (name === "note") $("markNote").value = "";
+  } catch (e) {
+    showMsg(`印を付けられませんでした（${label}）: ${e.message}`, true);
+  }
+}
+$("btnMarkBaseStart").onclick = () => sendMarker("baseline_start", "安静ベースライン開始");
+$("btnMarkBaseEnd").onclick = () => sendMarker("baseline_end", "安静ベースライン終了");
+$("btnMarkNote").onclick = () => sendMarker("note", "メモ");
+
+// ── Polar H10 ──
+let polarBusy = false;
+function renderPolar(p, sessionActive) {
+  const on = !!p.enabled;
+  const live = ["connecting", "recording", "stopping"].includes(p.state);
+  $("btnPolarStart").disabled = polarBusy || !on || live;
+  $("btnPolarStop").disabled = polarBusy || !on || !live || p.state === "stopping";
+  const fmtSec = (s) => s == null ? "-" : `${Math.floor(s / 60)}分${String(Math.floor(s % 60)).padStart(2, "0")}秒`;
+  const stateText = {
+    disabled: "Polar 無効（使うときは Server/.env に POLAR_ENABLED=1 を書いてサーバーを再起動）",
+    idle: "記録していません",
+    connecting: `接続中…（センサー: ${p.sensor}）`,
+    recording: `記録中: ${p.file}（${fmtSec(p.elapsed_sec)}）`,
+    stopping: "停止中（保存しています）…",
+    error: "記録が止まりました（下の出力を確認してください）",
+  }[p.state] || p.state || "-";
+  setStatus("dotPolarState", "txtPolarState",
+    p.state === "recording" ? "ok" : p.state === "error" ? "warn" : live ? "warn" : "", stateText);
+  const last = p.last_exit;
+  setStatus("dotPolarData", "txtPolarData", p.receiving ? "ok" : (p.state === "recording" ? "warn" : ""),
+    p.state === "recording"
+      ? (p.receiving ? `受信中: ${p.samples.toLocaleString()} サンプル（心電 約 ${fmtSec(p.seconds)}）`
+                     : `受信が止まっています（最後の受信から ${p.last_data_age_sec ?? "-"} 秒）。ベルトの装着・電極の湿り・電池を確認してください`)
+      : last ? `前回の記録: ${last.file}・${(last.samples || 0).toLocaleString()} サンプル（終了コード ${last.returncode}）` : "受信: -");
+  const showOut = p.state === "error" || p.state === "connecting";
+  $("polarOut").hidden = !showOut || !(p.output_tail || []).length;
+  $("polarOut").textContent = (p.output_tail || []).join("\n");
+  if (on && sessionActive && p.state !== "recording")
+    return "心電（Polar H10）を記録していません。［心電の記録開始］を押してください。";
+  if (on && p.state === "recording" && !p.receiving)
+    return "心電（Polar H10）の受信が止まっています。センサーの装着と電池を確認してください。";
+  return null;
+}
+
+async function polarCommand(action, label) {
+  polarBusy = true;
+  try {
+    const pid = quest && quest.participant_id ? quest.participant_id : "";
+    const res = await fetch("/api/experiment/polar", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action, participant_id: pid }),
+    });
+    const body = await res.json();
+    if (!res.ok) throw new Error(body.detail || res.statusText);
+    log(`Polar: ${label}` + (body.polar && body.polar.file ? `（${body.polar.file}）` : ""));
+  } catch (e) {
+    showMsg(`Polar の操作に失敗（${label}）: ${e.message}`, true);
+    log(`Polar 失敗 ${label}: ${e.message}`);
+  } finally {
+    polarBusy = false;
+  }
+}
+$("btnPolarStart").onclick = () => polarCommand("start", "記録開始");
+$("btnPolarStop").onclick = (e) => confirmTwice(e.currentTarget, "心電の記録停止", () => polarCommand("stop", "記録停止"));
+
+// ── Pupil Neon ──
+let neonBusy = false;
+function renderNeon(n, sessionActive) {
+  const on = !!n.enabled;
+  ["btnNeonRecStart", "btnNeonRecStop", "btnNeonTest", "btnNeonOffset", "btnNeonConnect"].forEach((id) => {
+    $(id).disabled = neonBusy || !on;
+  });
+  if (!on) {
+    setStatus("dotNeonConn", "txtNeonConn", "", n.last_error
+      ? `Neon 無効: ${n.last_error}`
+      : "Neon 無効（使うときは Server/.env に NEON_ENABLED=1 を書いてサーバーを再起動）");
+    setStatus("dotNeonRec", "txtNeonRec", "", "録画: -");
+    setStatus("dotNeonSync", "txtNeonSync", "ok", "時刻の記録: サーバーのログ（PC の UTC）には記録しています");
+    $("neonEvents").textContent = "";
+    return null;
+  }
+  $("btnNeonRecStart").disabled ||= !n.connected || n.recording;
+  $("btnNeonRecStop").disabled ||= !n.connected || !n.recording;
+  $("btnNeonTest").disabled ||= !n.connected;
+  $("btnNeonOffset").disabled ||= !n.connected;
+  setStatus("dotNeonConn", "txtNeonConn", n.connected ? "ok" : "warn",
+    n.connected
+      ? `接続中: ${n.device_name || "Neon"}（${n.ip || "-"}）` + (n.battery != null ? `・電池 ${n.battery}%` : "")
+      : `未接続${n.last_error ? `: ${n.last_error}` : "（接続を試みています）"}`);
+  setStatus("dotNeonRec", "txtNeonRec", n.recording ? "ok" : (n.connected ? "warn" : ""),
+    n.recording
+      ? `録画中（${n.recording_sec ?? "-"} 秒${n.recording_action ? `・${n.recording_action}` : ""}）`
+      : `録画していません${n.recording_action ? `（${n.recording_action}）` : ""}`);
+  setStatus("dotNeonSync", "txtNeonSync", n.offset_ms != null ? "ok" : (n.connected ? "warn" : ""),
+    n.offset_ms != null
+      ? `時計のずれ ${n.offset_ms} ms（往復 ${n.roundtrip_ms} ms・${new Date(n.offset_measured_utc).toLocaleTimeString("ja-JP")} に測定）`
+      : "時計のずれ: 未測定（未測定の間は、Neon に届いた時刻で記録されます）");
+  $("neonEvents").textContent =
+    `送った印 ${n.sent} 件（うち録画していない間 ${n.sent_while_not_recording} 件）・送信待ち ${n.queued} 件・失敗 ${n.failed} 件` +
+    (n.last_event ? `・直近: ${n.last_event}` : "");
+  if (sessionActive && !n.recording)
+    return n.connected
+      ? "Neon が録画していません。セッション中の印が Neon に保存されません（［Neon 録画開始］を押してください）。"
+      : "Neon に接続できていません。視線データと印が記録されていない可能性があります。";
+  return null;
+}
+
+async function neonCommand(action, label) {
+  neonBusy = true;
+  try {
+    const res = await fetch("/api/experiment/neon", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action }),
+    });
+    const body = await res.json();
+    if (!res.ok) throw new Error(body.detail || res.statusText);
+    log(`Neon: ${label}` + (body.recording_id ? `（録画ID ${body.recording_id}）` : ""));
+  } catch (e) {
+    showMsg(`Neon の操作に失敗（${label}）: ${e.message}`, true);
+    log(`Neon 失敗 ${label}: ${e.message}`);
+  } finally {
+    neonBusy = false;
+  }
+}
+$("btnNeonRecStart").onclick = () => neonCommand("recording_start", "録画開始");
+$("btnNeonRecStop").onclick = (e) => confirmTwice(e.currentTarget, "Neon 録画停止", () => neonCommand("recording_stop", "録画停止"));
+$("btnNeonTest").onclick = () => neonCommand("test_event", "テスト用の印");
+$("btnNeonOffset").onclick = () => neonCommand("estimate_offset", "時計のずれの再測定");
+$("btnNeonConnect").onclick = () => neonCommand("connect", "再接続");
 
 function setStatus(dotId, txtId, level, text) {
   $(dotId).className = "dot" + (level ? " " + level : "");

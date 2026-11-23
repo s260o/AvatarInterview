@@ -142,13 +142,18 @@ class LiveInterviewSession:
         self._send_lock = asyncio.Lock()
         self._last_question = ""             # 直前に参加者へ提示した面接官の発話（総評用の記録）
         self._all_questions: list[dict] = []  # この面接の主要質問（デバッグで減らす前）
+        self.practice = False                 # 本番前の練習面接（question_set=0）。総評に含めない
 
     def max_probes_setting(self) -> int:
+        if self.practice:
+            return self.bank["practice_settings"]["max_probes"]
         n = DEBUG["max_probes"]
         return self.bank["settings"]["max_probes"] if n is None else n
 
     def questions_setting(self) -> list[dict]:
         qs = self._all_questions
+        if self.practice:
+            return qs   # 練習はデバッグ設定の影響を受けない
         return qs[:-1] if DEBUG["drop_last_question"] and len(qs) > 1 else qs
 
     def apply_debug(self) -> None:
@@ -172,6 +177,17 @@ class LiveInterviewSession:
     def log(self, record: dict) -> None:
         self.ctx.log_conversation({"endpoint": "live", **{k: self.meta.get(k) for k in
                                    ("session_id", "participant_id", "session_number", "condition_id", "question_set")}, **record})
+
+    def sync(self, event: str, **fields) -> None:
+        """時刻合わせ用の印（PC の UTC で記録し、Neon にも送る。sync_events.py）。進行は止めない。"""
+        emit = getattr(self.ctx, "sync", None)
+        if emit is None:
+            return
+        try:
+            emit(event, **{k: self.meta.get(k) for k in
+                           ("session_id", "participant_id", "session_number", "condition_id", "question_set")}, **fields)
+        except Exception as e:
+            self.ctx.logger.warning("SYNC emit failed (%s): %s", event, e)
 
     # ── メインループ ──
     async def run(self) -> None:
@@ -204,6 +220,10 @@ class LiveInterviewSession:
         elif t == "playback_started":
             self.on_playback_started(m.get("utterance_id"), m)
         elif t == "playback_finished":
+            uid = m.get("utterance_id")
+            action = self._utterance_action.get(uid)
+            self.sync("playback_end", utterance_id=uid, phase=action.kind if action else None,
+                      question_id=action.question_id if action else None)
             STATUS.update(state="listening")
         elif t == "reaction":
             self.log({"type": "reaction", **{k: v for k, v in m.items() if k != "type"}})
@@ -214,16 +234,26 @@ class LiveInterviewSession:
     async def start(self, m: dict) -> None:
         await self.close_live()
         self.meta = {k: m.get(k) for k in ("session_id", "participant_id", "session_number", "condition_id", "question_set")}
+        # question_set=0 は本番前の練習面接（Unity の ExperimentConditionManager.StartPractice）
+        self.practice = not self.ctx.open_lab and str(m.get("question_set")) == "0"
+        self.sync("session_start", practice=self.practice or None)
+        st = self.bank["settings"]
+        intro = ""
         if self.ctx.open_lab:
             questions, closing, total = self.bank["demo"], self.ctx.demo_closing_text, self.ctx.open_lab_sec
+        elif self.practice:
+            st = self.bank["practice_settings"]
+            questions, closing = self.bank["practice"], self.bank["practice_closing"]
+            intro = self.bank.get("practice_intro", "")   # 面接官が操作を説明してから質問する
+            total = float(m.get("total_sec") or st["total_sec"])
         else:
             qs = str(m.get("question_set") or 1)
             questions = self.bank["sets"].get(qs, self.bank["sets"]["1"])
             closing, total = self.ctx.closing_text, float(m.get("total_sec") or self.bank["settings"]["total_sec"])
-        st = self.bank["settings"]
         self._all_questions = questions
         self.flow = InterviewFlow(self.questions_setting(), closing, total_sec=total, topic_sec=st["topic_sec"],
-                                  max_probes=self.max_probes_setting(), closing_margin_sec=st["closing_margin_sec"])
+                                  max_probes=self.max_probes_setting(), closing_margin_sec=st["closing_margin_sec"],
+                                  intro_text=intro)
         STATUS.clear()
         STATUS.update(state="connecting", **self.meta, model=self.ctx.model)
         if DEBUG["max_probes"] is not None or DEBUG["drop_last_question"]:
@@ -246,7 +276,8 @@ class LiveInterviewSession:
         dt = time.perf_counter() - t0
         STATUS.update(state="ready", connect_sec=round(dt, 2))
         self.ctx.logger.info("LIVE connected model=%s voice=%s %.2fs session=%s", self.ctx.model, self.ctx.voice, dt, self.meta)
-        self.log({"type": "session_start", "model": self.ctx.model, "voice": self.ctx.voice,
+        self.sync("live_ready", connect_sec=round(dt, 2))
+        self.log({"type": "session_start", "practice": self.practice, "model": self.ctx.model, "voice": self.ctx.voice,
                   "questions_version": self.bank.get("version"), "total_sec": total, "connect_sec": round(dt, 2),
                   "max_probes": self.flow.max_probes, "main_questions": len(self.flow.questions),
                   "debug": dict(DEBUG)})
@@ -257,6 +288,7 @@ class LiveInterviewSession:
         if not self.live or not self.flow:
             await self.send_json({"type": "error", "message": "session_start が先に必要です"})
             return
+        self.sync("interview_begin")
         action = self.flow.opening()
         await self.live.send_client_content(
             turns=types.Content(role="user", parts=[types.Part(text=f"【指示】【逐語】「{action.text}」")]),
@@ -266,8 +298,10 @@ class LiveInterviewSession:
     # ── 回答 ──
     async def answer_start(self, answer_id: str | None) -> None:
         if self._turn_task and not self._turn_task.done():
+            self.sync("answer_start_ignored", answer_id=answer_id, reason="interviewer_speaking")
             await self.send_json({"type": "answer_ignored", "answer_id": answer_id, "reason": "面接官の発話中"})
             return
+        self.sync("answer_start", answer_id=answer_id)
         self._answer_id = answer_id
         self._answer_bytes = 0
         self._activity_started = False
@@ -293,6 +327,8 @@ class LiveInterviewSession:
             return  # 二重通知・終了済みの回答
         aid, nbytes = self._answer_id, self._answer_bytes
         self._answer_id = None
+        self.sync("answer_end", answer_id=aid, answer_audio_sec=round(nbytes / (INPUT_RATE * 2), 2),
+                  ignored=not self._activity_started)
         if not self._activity_started:
             # 0.4 秒未満：Live には何も送っていないので、そのまま捨てる
             self._pending = bytearray()
@@ -383,7 +419,7 @@ class LiveInterviewSession:
         text = "".join(out_text).strip()
         user_text = "".join(in_text).strip()
         # 総評用に、直前の質問とそれへの回答を記録する（読み直しの発話では回答を二重に数えない）
-        if user_text and not retry:
+        if user_text and not retry and not self.practice:   # 練習の回答は総評に含めない
             self.ctx.record_qa(self.meta.get("participant_id"), self.meta.get("session_number"),
                                self._last_question, user_text)
         if text and not diverged:
@@ -426,6 +462,9 @@ class LiveInterviewSession:
         action = self._utterance_action.get(uid)
         if not action or not self.flow:
             return
+        # 面接官の声が Quest で鳴り始めた（質問の提示時刻。読み直しの発話も含めて毎回記録する）
+        self.sync("playback_start", utterance_id=uid, phase=action.kind, question_id=action.question_id,
+                  client_latency_sec=m.get("latency_sec"))
         if self.flow.mark_presented(action.action_id):
             STATUS.update(topic_index=self.flow.topic_index, probes=self.flow.probes,
                           remaining_sec=round(self.flow.remaining_sec(), 1),
@@ -441,6 +480,7 @@ class LiveInterviewSession:
                 await self._turn_task
         self._turn_task = None
         if self.live is not None and self.flow is not None:
+            self.sync("session_end")
             self.log({"type": "session_end", **self.flow.summary()})
         await self._stack.aclose()
         self._stack = contextlib.AsyncExitStack()

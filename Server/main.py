@@ -11,7 +11,7 @@ import os
 import struct
 import time
 import wave
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote
@@ -144,7 +144,9 @@ _TEXT_FIELDS = ("user_text", "assistant_text", "transcript", "text")
 def log_conversation(record: dict) -> None:
     """面接1ターンを JSONL として追記保存する（実験データ用）。
     オープンラボモードでは実験データと混ざらないよう別ファイルに書き、発話内容は既定で残さない。"""
-    record = {"time": datetime.now().isoformat(timespec="seconds"), **record}
+    # time は従来どおり（ローカル時刻・秒）。時刻合わせには time_utc（UTC・ミリ秒）を使う
+    record = {"time": datetime.now().isoformat(timespec="seconds"),
+              "time_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"), **record}
     if "expression" in record or "requested" in record:
         record["expression_policy"] = EXPRESSION_POLICY_VERSION
     name = "conversation"
@@ -446,6 +448,32 @@ class ApiRequest(BaseModel):
 # ============================================================
 SESSION: list[dict] = []
 
+# ============================================================
+# 時刻合わせ用のイベント記録（Polar H10・Pupil Neon との対応づけ）
+#   logs/sync_events_YYYYMMDD.jsonl に PC の UTC（マイクロ秒）で記録し、
+#   NEON_ENABLED=1 なら同じイベントを Neon の録画にも書き込む。詳細は sync_events.py
+#   オープンラボでは記録しない（実験データと混ぜないため）
+# ============================================================
+import sync_events  # noqa: E402
+
+SYNC = sync_events.EventSync(LOG_DIR, logger, enabled=not OPEN_LAB_MODE)
+
+# Polar H10（心電）の記録。実験者パネルから開始・停止する。詳細は polar_recorder.py
+import polar_recorder  # noqa: E402
+
+POLAR = polar_recorder.PolarRecorder(LOG_DIR, logger, SYNC.emit, enabled=not OPEN_LAB_MODE)
+
+
+@app.on_event("startup")
+async def _start_sync():
+    await SYNC.start()
+
+
+@app.on_event("shutdown")
+async def _stop_sync():
+    await POLAR.shutdown()   # 記録中なら止めて保存してから
+    await SYNC.stop()
+
 
 @app.on_event("startup")
 async def _reset_on_startup():
@@ -481,8 +509,8 @@ async def reset_session():
 #   自分の状態を報告しつつ、溜まっている操作コマンドを受け取って実行する。
 #   参加者のヘッドセットには条件ラベル等を一切表示しないための仕組み。
 # ============================================================
-EXPERIMENT_COMMAND_TYPES = {"start_next", "end_session", "set_participant", "reset_participant", "recover_avatar", "expression",
-                            "set_backchannel_chance"}
+EXPERIMENT_COMMAND_TYPES = {"start_next", "start_practice", "end_session", "set_participant", "reset_participant",
+                            "recover_avatar", "expression", "set_backchannel_chance"}
 QUEST_TIMEOUT_SEC = 3.0  # これ以上ポーリングが無ければ「未接続」とみなす
 
 EXPERIMENT = {
@@ -536,6 +564,13 @@ async def experiment_command(cmd: ExperimentCommand):
     EXPERIMENT["next_id"] += 1
     EXPERIMENT["pending"].append(entry)
     logger.info("EXPERIMENT command queued: %s", entry)
+    if cmd.type in ("start_next", "start_practice", "end_session", "set_participant", "reset_participant"):
+        # 実験者がボタンを押した時刻（Quest が実行するのはこの後のポーリング時）
+        quest = EXPERIMENT["quest_status"] or {}
+        SYNC.emit("experimenter_" + cmd.type, command_id=entry["id"],
+                  participant_id=entry["participant_id"] or quest.get("participant_id"),
+                  group=entry["group"] or quest.get("group"),
+                  session_number=quest.get("session_number"), condition_id=quest.get("condition_id"))
     if cmd.type == "expression":
         # 人間条件でオペレーターが出した表情も、AI条件の表情と同じログに残す（分析用）
         quest = EXPERIMENT["quest_status"] or {}
@@ -727,7 +762,81 @@ async def experiment_status():
             "sender_connected": VOICE["sender"] is not None,
             "receivers": len(VOICE["receivers"]),
         },
+        "neon": SYNC.status(),
+        "polar": POLAR.status(),
     }
+
+
+class MarkerRequest(BaseModel):
+    name: str          # baseline_start / baseline_end / note
+    note: str | None = None
+
+
+@app.post("/api/experiment/marker")
+async def experiment_marker(req: MarkerRequest):
+    """実験者が手動で時刻の印を付ける（安静ベースラインの開始・終了など）。
+    sync_events に PC の UTC で記録し、Neon 録画中なら Neon にも入る。"""
+    if OPEN_LAB_MODE:
+        raise HTTPException(status_code=404, detail="オープンラボモードでは使えません。")
+    if req.name not in ("baseline_start", "baseline_end", "note"):
+        raise HTTPException(status_code=400, detail=f"未知の印です: {req.name}")
+    quest = EXPERIMENT["quest_status"] or {}
+    rec = SYNC.emit("marker_" + req.name, participant_id=quest.get("participant_id"),
+                    session_number=quest.get("session_number"), note=(req.note or "").strip()[:200] or None)
+    return {"status": "ok", "pc_utc": rec["pc_utc"] if rec else None}
+
+
+class PolarCommand(BaseModel):
+    action: str  # start / stop
+    participant_id: str | None = None
+
+
+@app.post("/api/experiment/polar")
+async def experiment_polar(cmd: PolarCommand):
+    """実験者パネルから Polar H10 の記録を開始・停止する（1 参加者 1 ファイル）。"""
+    if OPEN_LAB_MODE:
+        raise HTTPException(status_code=404, detail="オープンラボモードでは使えません。")
+    try:
+        if cmd.action == "start":
+            pid = (cmd.participant_id or "").strip() or (EXPERIMENT["quest_status"] or {}).get("participant_id")
+            return {"status": "ok", "polar": await POLAR.start(pid)}
+        if cmd.action == "stop":
+            return {"status": "ok", "polar": await POLAR.stop()}
+    except Exception as e:
+        logger.warning("POLAR command %s failed: %s", cmd.action, e)
+        raise HTTPException(status_code=409, detail=f"{e}")
+    raise HTTPException(status_code=400, detail=f"未知の操作です: {cmd.action}")
+
+
+class NeonCommand(BaseModel):
+    action: str  # connect / recording_start / recording_stop / estimate_offset / test_event
+
+
+@app.post("/api/experiment/neon")
+async def experiment_neon(cmd: NeonCommand):
+    """実験者ページから Neon を操作する（録画の開始・停止、再接続、時計のずれの再測定、テスト用の印）。"""
+    if OPEN_LAB_MODE:
+        raise HTTPException(status_code=404, detail="オープンラボモードでは使えません。")
+    try:
+        if cmd.action == "connect":
+            SYNC.request_reconnect()
+        elif cmd.action == "estimate_offset":
+            SYNC.request_offset()
+        elif cmd.action == "recording_start":
+            rec_id = await SYNC.recording_start()
+            return {"status": "ok", "recording_id": rec_id, "neon": SYNC.status()}
+        elif cmd.action == "recording_stop":
+            await SYNC.recording_stop()
+        elif cmd.action == "test_event":
+            SYNC.emit("test_event")
+        else:
+            raise HTTPException(status_code=400, detail=f"未知の操作です: {cmd.action}")
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.warning("NEON command %s failed: %s", cmd.action, e)
+        raise HTTPException(status_code=409, detail=f"{type(e).__name__}: {e}")
+    return {"status": "ok", "neon": SYNC.status()}
 
 
 # ============================================================
@@ -1432,7 +1541,7 @@ import live_interview  # noqa: E402
 live_interview.attach(app, SimpleNamespace(
     logger=logger, log_conversation=log_conversation, redact=_redact, ws_authorized=ws_authorized,
     api_key=GEMINI_API_KEY, model=LIVE_MODEL, voice=LIVE_VOICE, turn_timeout=LIVE_TURN_TIMEOUT_SEC,
-    record_qa=record_qa,
+    record_qa=record_qa, sync=SYNC.emit,
     closing_text=CLOSING_TEXT, demo_closing_text=DEMO_CLOSING_TEXT,
     open_lab=OPEN_LAB_MODE, open_lab_sec=OPEN_LAB_DURATION_SEC,
 ))

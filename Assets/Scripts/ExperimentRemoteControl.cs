@@ -28,12 +28,16 @@ public class ExperimentRemoteControl : MonoBehaviour
         public int session_number;     // 1..4（0 は未開始）
         public int session_count;
         public bool session_active;
+        public bool practice_active;   // 練習面接中（本番の回数に数えない）
         public bool all_sessions_done;
         public string condition_id;    // "A".."D"（未開始は "-"）
         public string evaluator;       // "AI" / "人間"
         public string nonverbal;       // "High" / "Low"
         public float remaining_seconds;
         public string instruction;
+        public string next_condition_id;     // 次に開始する回の条件（セッションの間だけ。なければ "")
+        public string next_evaluator;        // その回で説明する制御主体（"AI" / "人間"）
+        public string next_instruction;      // その回の前に口頭で読む教示
         public string[] seed_questions;      // WoZ の人間条件で評価者が読む質問（AutoAll では空）
         public string control_mode;          // auto（全条件自動・教示のみ変える）/ woz
         public string voice_state;     // Idle / Recording / Processing / Speaking
@@ -195,8 +199,14 @@ public class ExperimentRemoteControl : MonoBehaviour
                 else { m.StartNextSession(); result = $"OK: セッション {m.SessionNumber} を開始"; }
                 break;
 
+            case "start_practice":
+                if (m.IsSessionActive) result = "無視: 実行中のセッションがあります";
+                else result = m.StartPractice() ? "OK: 練習面接を開始" : "無視: 練習面接を開始できません（Live 経路のみ）";
+                break;
+
             case "end_session":
                 if (!m.IsSessionActive) result = "無視: 実行中のセッションがありません";
+                else if (m.IsPracticeActive) { m.EndSession(); result = "OK: 練習面接を終了"; }
                 else { int n = m.SessionNumber; m.EndSession(); result = $"OK: セッション {n} を終了"; }
                 break;
 
@@ -301,6 +311,20 @@ public class ExperimentRemoteControl : MonoBehaviour
             avatar_level = expressionApplier != null ? expressionApplier.currentLevel.ToString() : "",
             backchannel_chance = _reaction != null ? _reaction.backchannelChance : -1f,
         };
+        var next = m.NextCondition;
+        s.next_condition_id = next.HasValue ? next.Value.id.ToString() : "";
+        s.next_evaluator = next.HasValue ? ExperimentConditionManager.EvaluatorDisplayName(next.Value.evaluator) : "";
+        s.next_instruction = next.HasValue ? m.InstructionFor(next.Value.evaluator) : "";
+        if (m.IsPracticeActive)
+        {
+            // 練習面接中は条件・教示を練習用に差し替える（AI／人間のラベルは出さない）
+            s.practice_active = true;
+            s.condition_id = "練習";
+            s.evaluator = "";
+            s.nonverbal = m.practiceNonverbal.ToString();
+            s.instruction = m.PracticeInstruction;
+            s.seed_questions = new string[0];
+        }
         if (voiceClient != null)
         {
             s.voice_state = voiceClient.CurrentState.ToString();
