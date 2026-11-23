@@ -117,6 +117,18 @@ public class VoiceInterviewClient : MonoBehaviour
         // Git 管理外の設定ファイル（Resources/ServerSettings.json）で接続先が指定されていれば優先する
         if (!string.IsNullOrEmpty(ServerConfig.ApiBaseUrl))
             apiBaseUrl = ServerConfig.ApiBaseUrl;
+        // 起動後に自動検出（ServerDiscovery）でサーバーが見つかったら、その接続先に切り替える
+        ServerConfig.BaseUrlChanged += OnBaseUrlChanged;
+    }
+
+    void OnDestroy()
+    {
+        ServerConfig.BaseUrlChanged -= OnBaseUrlChanged;
+    }
+
+    private void OnBaseUrlChanged(string url)
+    {
+        apiBaseUrl = url;
     }
 
     void Start()

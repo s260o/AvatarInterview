@@ -105,6 +105,7 @@ public class HumanVoiceRelay : MonoBehaviour
     {
         if (shareFrom == null) shareFrom = FindObjectOfType<PerfectInterviewer>(true);
         if (voiceClient == null) voiceClient = FindObjectOfType<VoiceInterviewClient>(true);
+        ServerConfig.BaseUrlChanged += OnBaseUrlChanged;
         if (debugStartOnPlay)
         {
             Debug.LogWarning("[HumanVoiceRelay] Debug Start On Play が ON です（単体テスト用）。本番では OFF にしてください。");
@@ -197,11 +198,15 @@ public class HumanVoiceRelay : MonoBehaviour
         get
         {
             if (!string.IsNullOrEmpty(wsUrlOverride)) return wsUrlOverride;
-            string baseUrl = voiceClient != null ? voiceClient.apiBaseUrl : "http://127.0.0.1:8001";
-            if (baseUrl.StartsWith("https://")) baseUrl = "wss://" + baseUrl.Substring(8);
-            else if (baseUrl.StartsWith("http://")) baseUrl = "ws://" + baseUrl.Substring(7);
-            return baseUrl.TrimEnd('/') + "/ws/voice/recv";
+            return WsUrlFrom(voiceClient != null ? voiceClient.apiBaseUrl : "http://127.0.0.1:8001");
         }
+    }
+
+    private static string WsUrlFrom(string baseUrl)
+    {
+        if (baseUrl.StartsWith("https://")) baseUrl = "wss://" + baseUrl.Substring(8);
+        else if (baseUrl.StartsWith("http://")) baseUrl = "ws://" + baseUrl.Substring(7);
+        return baseUrl.TrimEnd('/') + "/ws/voice/recv";
     }
 
     private void StartNetwork()
@@ -481,6 +486,23 @@ public class HumanVoiceRelay : MonoBehaviour
 
     void OnDestroy()
     {
+        ServerConfig.BaseUrlChanged -= OnBaseUrlChanged;
         StopNetwork();
+    }
+
+    /// <summary>
+    /// 中継中に接続先が変わった（ServerDiscovery が探し直してサーバーを見つけた）ら、新しい接続先で受信し直す。
+    /// 古い接続先のまま再接続を繰り返さないようにするため。
+    /// </summary>
+    private void OnBaseUrlChanged(string baseUrl)
+    {
+        if (!relaying || source != RelaySource.Network || _cts == null || !string.IsNullOrEmpty(wsUrlOverride)) return;
+        _cts.Cancel();
+        _cts = new CancellationTokenSource();
+        string url = WsUrlFrom(baseUrl);
+        string auth = ServerConfig.AuthorizationHeader;
+        var token = _cts.Token;
+        Debug.Log($"[HumanVoiceRelay] 接続先が変わったため受信し直します: {url}");
+        _netTask = Task.Run(() => ReceiveLoop(url, auth, token));
     }
 }
