@@ -342,6 +342,9 @@ public class GazeTargetLogger : MonoBehaviour
     // ── 時計のずれ ──
     private IEnumerator ClockSyncLoop()
     {
+        // 起動時のサーバー自動検出（ServerDiscovery）が終わるまで最大 3 秒待つ
+        float t0 = Time.realtimeSinceStartup;
+        while (!ServerDiscovery.Settled && Time.realtimeSinceStartup - t0 < 3f) yield return null;
         while (true)
         {
             yield return MeasureClockOffset(8);
