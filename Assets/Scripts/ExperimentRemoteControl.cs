@@ -139,12 +139,16 @@ public class ExperimentRemoteControl : MonoBehaviour
             enabled = false;
             return;
         }
-        Debug.Log($"[RemoteControl] 実験者ページ: {ApiBaseUrl}/experimenter");
         StartCoroutine(CoPollLoop());
     }
 
     private IEnumerator CoPollLoop()
     {
+        // 起動時のサーバー自動検出（ServerDiscovery）が終わるまで最大 3 秒待つ（古い接続先に送って待たされないように）
+        float t0 = Time.realtimeSinceStartup;
+        while (!ServerDiscovery.Settled && Time.realtimeSinceStartup - t0 < 3f) yield return null;
+        Debug.Log($"[RemoteControl] 実験者ページ: {ApiBaseUrl}/experimenter");
+
         var wait = new WaitForSecondsRealtime(pollInterval);
         while (true)
         {
@@ -164,6 +168,9 @@ public class ExperimentRemoteControl : MonoBehaviour
         req.timeout = 5;
         ServerConfig.Authorize(req);
         yield return req.SendWebRequest();
+
+        // つながらない状態が続いたら、ServerDiscovery が LAN 内のサーバーを探し直す
+        ServerDiscovery.ReportRequestResult(req.result != UnityWebRequest.Result.ConnectionError);
 
         if (req.result != UnityWebRequest.Result.Success)
         {

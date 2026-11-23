@@ -468,14 +468,22 @@ import gaze_logger  # noqa: E402
 
 GAZE = gaze_logger.GazeLogger(LOG_DIR, logger, SYNC.emit, enabled=not OPEN_LAB_MODE)
 
+# Quest からの「サーバーはどこ？」（UDP ブロードキャスト）に答える。PC の IP が変わっても再ビルド不要にするため。
+# 詳細は server_discovery.py（オープンラボでも Quest が接続できるよう常に有効。DISCOVERY_ENABLED=0 で無効）
+import server_discovery  # noqa: E402
+
+DISCOVERY = server_discovery.DiscoveryResponder(API_TOKEN, logger)
+
 
 @app.on_event("startup")
 async def _start_sync():
     await SYNC.start()
+    DISCOVERY.start()
 
 
 @app.on_event("shutdown")
 async def _stop_sync():
+    DISCOVERY.stop()
     await POLAR.shutdown()   # 記録中なら止めて保存してから
     GAZE.shutdown()
     await SYNC.stop()
@@ -771,6 +779,7 @@ async def experiment_status():
         "neon": SYNC.status(),
         "polar": POLAR.status(),
         "gaze": GAZE.status(),
+        "discovery": DISCOVERY.status(),
     }
 
 
