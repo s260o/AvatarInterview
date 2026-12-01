@@ -5,6 +5,8 @@
   - 追質問の回数は「決めた数」ではなく、実際に再生が始まった時点で1回だけ確定する
   - 1話題は max_probes 回まで・約 topic_sec 秒。時間を埋めるための追加の追質問・予備質問は使わない
   - 全体の残り時間が closing_margin_sec を切ったら、新しい質問を出さずに締める（全体上限を優先）
+  - 参加者の聞き返し（実験者の［聞き返しに応じる］）で読み直した発話は "repeat" とし、追質問にも
+    話題の進行にも数えない。聞き返しへの応答として出しかけた行動は void() で取り消す（進行状態を元に戻す）
 """
 from __future__ import annotations
 
@@ -24,7 +26,7 @@ def load_question_bank(path: Path = QUESTIONS_PATH) -> dict:
 @dataclass
 class Action:
     action_id: int
-    kind: str                    # "seed" / "probe" / "closing"
+    kind: str                    # "seed" / "probe" / "closing" / "repeat"（聞き返しによる読み直し。数えない）
     topic_index: int             # 対象の主要質問の番号（0始まり）
     question_id: str | None
     text: str | None             # seed / closing は逐語で話す文
@@ -57,6 +59,8 @@ class InterviewFlow:
     _decided: dict = field(default_factory=dict)    # answer_id -> Action
     _actions: dict = field(default_factory=dict)    # action_id -> Action
     _presented: set = field(default_factory=set)    # 提示を確定した action_id
+    _voided: set = field(default_factory=set)       # 取り消した action_id（聞き返しへの応答として出しかけたもの）
+    _before: dict = field(default_factory=dict)     # action_id -> 提示前の進行状態（取り消し用）
     history: list = field(default_factory=list)     # 提示した行動の記録
 
     # ── 行動を作る ──
@@ -75,6 +79,16 @@ class InterviewFlow:
                    bool(q.get("allow_smile", True)) if q else False, answer_id, reason,
                    # 相槌なしは主要質問への回答だけ。同じ話題の追質問への回答では相槌を出す
                    allow_backchannel=bool(q.get("allow_backchannel", True)) if q and kind == "seed" else True)
+        self._next_id += 1
+        self._actions[a.action_id] = a
+        return a
+
+    def make_repeat(self, source: Action | None, text: str, answer_id: str | None = None) -> Action:
+        """直前に提示した発話 text を、聞き返しに応じてそのまま読み直す行動。進行には数えない。"""
+        a = Action(self._next_id, "repeat", source.topic_index if source else self.topic_index,
+                   source.question_id if source else None, text,
+                   source.allow_smile if source else True, answer_id, "repeat request",
+                   allow_backchannel=source.allow_backchannel if source else True)
         self._next_id += 1
         self._actions[a.action_id] = a
         return a
@@ -113,13 +127,14 @@ class InterviewFlow:
 
     def mark_presented(self, action_id: int) -> bool:
         """行動の音声が実際に再生され始めたら呼ぶ。進行状態を1回だけ進める。"""
-        if action_id in self._presented or action_id not in self._actions:
+        if action_id in self._presented or action_id in self._voided or action_id not in self._actions:
             return False
         a = self._actions[action_id]
         self._presented.add(action_id)
         now = self.clock()
         if self.interview_start is None:
             self.interview_start = now
+        self._before[action_id] = (self.topic_index, self.probes, self.topic_start, self.finished)
         if a.kind == "seed":
             self.topic_index = a.topic_index
             self.probes = 0
@@ -131,16 +146,32 @@ class InterviewFlow:
         self.history.append({**asdict(a), "presented_at_sec": round(now - self.interview_start, 1)})
         return True
 
+    def void(self, action_id: int) -> bool:
+        """聞き返しへの応答として出しかけた行動を取り消す。提示済みなら進行状態を提示前に戻す。
+        取り消せるのは直近に提示した行動だけ（それより前の行動はそのまま）。"""
+        if action_id in self._voided or action_id not in self._actions:
+            return False
+        self._voided.add(action_id)
+        if action_id in self._before:
+            self.topic_index, self.probes, self.topic_start, self.finished = self._before.pop(action_id)
+            for h in self.history:
+                if h["action_id"] == action_id:
+                    h["voided"] = True
+        return True
+
     def summary(self) -> dict:
-        asked = sorted({h["question_id"] for h in self.history if h["kind"] == "seed"})
+        counted = [h for h in self.history if not h.get("voided")]
+        asked = sorted({h["question_id"] for h in counted if h["kind"] == "seed"})
         probes_per_topic: dict[str, int] = {}
-        for h in self.history:
+        for h in counted:
             if h["kind"] == "probe" and h["question_id"]:
                 probes_per_topic[h["question_id"]] = probes_per_topic.get(h["question_id"], 0) + 1
         return {
             "asked_main_questions": asked,
             "unasked_main_questions": [q["id"] for q in self.questions if q["id"] not in asked],
             "probes_per_topic": probes_per_topic,
+            "repeats": sum(1 for h in self.history if h["kind"] == "repeat"),
+            "voided": sum(1 for h in self.history if h.get("voided")),
             "finished": self.finished,
             "elapsed_sec": None if self.interview_start is None else round(self.clock() - self.interview_start, 1),
         }

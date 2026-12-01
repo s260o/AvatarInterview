@@ -103,6 +103,10 @@
       <span class="muted" style="font-size:13px">本番前に1回（約2分・1問）。本番の回数には数えず、総評にも含めません。AI／人間の教示はしません</span>
     </div>
     <div class="row" style="margin-top:10px">
+      <button id="btnRepeat">聞き返しに応じる</button>
+      <span class="muted" style="font-size:13px">参加者が「もう一度お願いします」などと聞き返したら押す。直前の質問をそのまま読み直し、追質問には数えません（面接官がすでに応答し始めていたら、それを止めて取り消します）</span>
+    </div>
+    <div class="row" style="margin-top:10px">
       <button id="btnRecover">アバター復旧</button>
       <span class="muted" style="font-size:13px">読み上げや録音が止まって固まったときに、アバターを待機状態へ戻します</span>
     </div>
@@ -272,6 +276,20 @@
     </p>
   </section>
 
+  <!-- 視線の当たり先（Quest の GazeTargetLogger） -->
+  <section class="card wide" id="gazeCard">
+    <h2>視線の当たり先（アバターの注視）</h2>
+    <ul class="status-list" style="margin:0 0 10px">
+      <li><span class="dot" id="dotGazeRecv"></span><span id="txtGazeRecv">-</span></li>
+      <li><span class="dot" id="dotGazeShare"></span><span id="txtGazeShare">-</span></li>
+    </ul>
+    <p class="muted" style="margin:6px 0 0; font-size:13px">
+      Quest が Neon の視線を受け取り、アバターの目・顔・体・それ以外のどこを見ていたかを毎フレーム送ってきます。操作は不要です（アプリの起動中は常に記録）。
+      ファイルはサーバーの logs/gaze/gaze_参加者ID_日時.csv に保存されます（参加者IDが変わると新しいファイル）。
+      時刻は Quest の時計をこの PC の時計に換算したもので、sync_events・Polar H10 と同じ時計です。
+    </p>
+  </section>
+
   <!-- 相槌の確率 -->
   <section class="card wide">
     <h2>相槌の声の確率（High 条件のみ）</h2>
@@ -367,6 +385,18 @@ $("btnSet").onclick = () => {
 };
 $("btnReset").onclick = (e) => confirmTwice(e.currentTarget, "進行リセット", () => send("reset_participant"));
 $("btnRecover").onclick = () => send("recover_avatar");
+$("btnRepeat").onclick = async () => {
+  try {
+    const res = await fetch("/api/experiment/repeat", { method: "POST" });
+    const body = await res.json();
+    if (!res.ok) throw new Error(body.detail || res.statusText);
+    showMsg(body.message);
+    log(`聞き返し（${body.mode}）: ${body.message}`);
+  } catch (e) {
+    showMsg(`聞き返しに応じられません: ${e.message}`, true);
+    log(`聞き返し失敗: ${e.message}`);
+  }
+};
 
 const fmtTime = (sec) => {
   const s = Math.max(0, Math.floor(sec));
@@ -406,6 +436,7 @@ function render(st) {
   $("btnSet").disabled = !connected || active;
   $("btnReset").disabled = !connected || active;
   $("btnRecover").disabled = !connected;
+  $("btnRepeat").disabled = !connected || !(active || practice);
 
   // 警告
   const alerts = [];
@@ -439,6 +470,7 @@ function render(st) {
   else if (q.audio_pipeline !== "live") $("liveInfo").textContent = "旧経路（録音 → 認識 → 生成 → 合成）";
   else {
     const parts = ["Live"];
+    if (lv.voice) parts.push(`声 ${lv.voice}`);
     if (lv.topic_index != null && lv.topic_index >= 0) parts.push(`質問 ${lv.topic_index + 1}/3・追質問 ${lv.probes ?? 0}/2`);
     if (q.live_latency_sec >= 0) parts.push(`応答遅延 ${q.live_latency_sec.toFixed(1)}秒`);
     else if (lv.last_server_latency_sec != null) parts.push(`サーバー側の遅延 ${lv.last_server_latency_sec}秒`);
@@ -514,9 +546,12 @@ function render(st) {
     alerts.push(`デバッグ設定が有効です（${dbgItems.join("・")}）。本番の前に、下の「デバッグ」で解除してください。`);
 
   const neonAlert = renderNeon(st.neon || {}, active);
+  if (active && (st.live || {}).voice_warning)
+    alerts.push(`面接官の声: ${st.live.voice_warning}（声 ${st.live.voice}）。参加者IDと群の設定を確認してください。`);
   if (neonAlert) alerts.push(neonAlert);
   const polarAlert = renderPolar(st.polar || {}, active);
   if (polarAlert) alerts.push(polarAlert);
+  renderGaze(st.gaze || {});
 
   $("alert").hidden = alerts.length === 0;
   $("alert").innerHTML = alerts.map((a) => `<div>${a}</div>`).join("");
@@ -567,6 +602,28 @@ async function sendMarker(name, label) {
 $("btnMarkBaseStart").onclick = () => sendMarker("baseline_start", "安静ベースライン開始");
 $("btnMarkBaseEnd").onclick = () => sendMarker("baseline_end", "安静ベースライン終了");
 $("btnMarkNote").onclick = () => sendMarker("note", "メモ");
+
+// ── 視線の当たり先 ──
+function renderGaze(g) {
+  if (!g.enabled) {
+    setStatus("dotGazeRecv", "txtGazeRecv", "", "記録無効（オープンラボモード）");
+    setStatus("dotGazeShare", "txtGazeShare", "", "-");
+    return;
+  }
+  const off = g.clock_offset_ms == null ? "-" : `${Math.round(g.clock_offset_ms)}ms`;
+  const rtt = g.clock_rtt_ms == null ? "-" : `${Math.round(g.clock_rtt_ms)}ms`;
+  setStatus("dotGazeRecv", "txtGazeRecv", g.receiving ? "ok" : (g.rows_total ? "warn" : ""),
+    g.receiving
+      ? `受信中: ${g.file}（${(g.rows_total || 0).toLocaleString()} 行・Quest との時計のずれ ${off}・往復 ${rtt}）`
+      : g.rows_total ? `受信が止まっています（最後の受信から ${g.last_data_age_sec ?? "-"} 秒）。Quest のアプリと NeonXR を確認してください`
+      : "まだ届いていません（NeonXR を置いたアプリが Quest で動いていると届きます）");
+  const s = g.recent_share || {};
+  const pct = (k) => `${Math.round((s[k] || 0) * 100)}%`;
+  setStatus("dotGazeShare", "txtGazeShare", g.receiving && (s.invalid || 0) < 0.5 ? "ok" : (g.receiving ? "warn" : ""),
+    g.recent_rows
+      ? `直近10秒: 目 ${pct("eyes")}・顔 ${pct("face")}・体 ${pct("body")}・それ以外 ${pct("other")}・何も当たらない ${pct("none")}・視線なし ${pct("invalid")}`
+      : "直近10秒: -");
+}
 
 // ── Polar H10 ──
 let polarBusy = false;

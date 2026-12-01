@@ -80,6 +80,12 @@ CHAT_THINKING_LEVEL = os.environ.get("GEMINI_CHAT_THINKING_LEVEL", "low")
 # Gemini Live（音声の逐次送受信）。/ws/interview/live で使う
 LIVE_MODEL = os.environ.get("GEMINI_LIVE_MODEL", "gemini-3.8-live")
 LIVE_VOICE = os.environ.get("GEMINI_LIVE_VOICE", TTS_VOICE)
+# 本番の面接官の声は「AI と説明する回」と「人間と説明する回」で変える（2つの声の組）。
+#   1・2群：AI＝1つ目、人間＝2つ目 ／ 3・4群：AI＝2つ目、人間＝1つ目（声の割り当てを群で入れ替える）
+#   練習面接・オープンラボは LIVE_VOICE。詳細は live_voice_for()
+LIVE_VOICE_PAIR = [v.strip() for v in os.environ.get("GEMINI_LIVE_VOICE_PAIR", "Charon,Fenrir").split(",") if v.strip()]
+if len(LIVE_VOICE_PAIR) != 2 or LIVE_VOICE_PAIR[0] == LIVE_VOICE_PAIR[1]:
+    raise RuntimeError("GEMINI_LIVE_VOICE_PAIR は異なる2つの声をカンマ区切りで指定してください（例: Charon,Fenrir）")
 LIVE_TURN_TIMEOUT_SEC = float(os.environ.get("GEMINI_LIVE_TURN_TIMEOUT_SEC", "30"))
 
 # ============================================================
@@ -463,6 +469,11 @@ import polar_recorder  # noqa: E402
 
 POLAR = polar_recorder.PolarRecorder(LOG_DIR, logger, SYNC.emit, enabled=not OPEN_LAB_MODE)
 
+# 視線の当たり先（Quest の GazeTargetLogger から届く）。logs/gaze/ に保存。詳細は gaze_logger.py
+import gaze_logger  # noqa: E402
+
+GAZE = gaze_logger.GazeLogger(LOG_DIR, logger, SYNC.emit, enabled=not OPEN_LAB_MODE)
+
 # Quest からの「サーバーはどこ？」（UDP ブロードキャスト）に答える。PC の IP が変わっても再ビルド不要にするため。
 # 詳細は server_discovery.py（オープンラボでも Quest が接続できるよう常に有効。DISCOVERY_ENABLED=0 で無効）
 import server_discovery  # noqa: E402
@@ -480,6 +491,7 @@ async def _start_sync():
 async def _stop_sync():
     DISCOVERY.stop()
     await POLAR.shutdown()   # 記録中なら止めて保存してから
+    GAZE.shutdown()
     await SYNC.stop()
 
 
@@ -661,16 +673,29 @@ FEEDBACK_PROMPT = """あなたは就職面接の評価担当者です。
 - 文字起こしの誤りと思われる部分を推測で補った内容。"""
 
 
-def record_qa(participant_id, session_number, question: str, answer: str) -> None:
-    """面接の質問と回答を1組ためる（Live 経路・旧経路の両方から呼ぶ）。"""
-    if OPEN_LAB_MODE or not participant_id or not answer:
-        return
+def _session_index(session_number) -> int:
     try:
-        n = int(session_number or 0)
+        return int(session_number or 0)
     except (TypeError, ValueError):
-        n = 0
-    TRANSCRIPTS.setdefault(str(participant_id), {}).setdefault(n, []).append(
-        {"question": question or "", "answer": answer})
+        return 0
+
+
+def record_qa(participant_id, session_number, question: str, answer: str) -> dict | None:
+    """面接の質問と回答を1組ためる（Live 経路・旧経路の両方から呼ぶ）。ためた1組を返す（取り消し用）。"""
+    if OPEN_LAB_MODE or not participant_id or not answer:
+        return None
+    entry = {"question": question or "", "answer": answer}
+    TRANSCRIPTS.setdefault(str(participant_id), {}).setdefault(_session_index(session_number), []).append(entry)
+    return entry
+
+
+def discard_qa(participant_id, session_number, entry: dict) -> None:
+    """record_qa でためた1組を取り除く（聞き返しの発言を回答として記録してしまった場合）。"""
+    items = TRANSCRIPTS.get(str(participant_id), {}).get(_session_index(session_number), [])
+    for i, e in enumerate(items):
+        if e is entry:
+            del items[i]
+            return
 
 
 class FeedbackRequest(BaseModel):
@@ -754,6 +779,19 @@ async def experiment_debug(req: DebugSettings):
     return live_interview.DEBUG
 
 
+@app.post("/api/experiment/repeat")
+async def experiment_repeat():
+    """［聞き返しに応じる］：参加者が「もう一度お願いします」などと聞き返したときに押す。
+    直前の質問を一字一句そのまま読み直し、追質問・話題の進行には数えない（Live 経路のみ。詳細は live_interview.py）。"""
+    if OPEN_LAB_MODE:
+        raise HTTPException(status_code=404, detail="オープンラボモードでは使えません。")
+    result = await live_interview.request_repeat()
+    logger.info("EXPERIMENT repeat: %s", result)
+    if not result.get("ok"):
+        raise HTTPException(status_code=409, detail=result.get("message", "読み直せませんでした。"))
+    return result
+
+
 @app.get("/api/experiment/status")
 async def experiment_status():
     if OPEN_LAB_MODE:
@@ -772,6 +810,7 @@ async def experiment_status():
         },
         "neon": SYNC.status(),
         "polar": POLAR.status(),
+        "gaze": GAZE.status(),
         "discovery": DISCOVERY.status(),
     }
 
@@ -815,6 +854,33 @@ async def experiment_polar(cmd: PolarCommand):
         logger.warning("POLAR command %s failed: %s", cmd.action, e)
         raise HTTPException(status_code=409, detail=f"{e}")
     raise HTTPException(status_code=400, detail=f"未知の操作です: {cmd.action}")
+
+
+@app.get("/api/time")
+async def server_time():
+    """Quest がこの PC との時計のずれを測るための現在時刻（UTC・ナノ秒とミリ秒）。
+    往復時間が最も短かった測定を使い、ずれ = サーバー時刻 −（送信時刻 + 受信時刻）/ 2 とする（GazeTargetLogger.cs）。"""
+    ns = time.time_ns()
+    return {"server_unix_ns": ns, "server_unix_ms": ns / 1e6}
+
+
+class GazeBatch(BaseModel):
+    participant_id: str | None = None
+    device: str | None = None
+    clock_offset_ms: float | None = None
+    clock_rtt_ms: float | None = None
+    rows: list[dict] = []
+
+
+@app.post("/api/gaze/batch")
+async def gaze_batch(batch: GazeBatch):
+    """Quest から視線の当たり先をまとめて受け取り、logs/gaze/ の CSV に追記する。"""
+    if OPEN_LAB_MODE:
+        return {"status": "ignored", "rows": 0}
+    pid = (batch.participant_id or "").strip() or (EXPERIMENT["quest_status"] or {}).get("participant_id")
+    n = await asyncio.to_thread(GAZE.write_batch, pid, batch.device or "", batch.rows,
+                                batch.clock_offset_ms, batch.clock_rtt_ms)
+    return {"status": "ok", "rows": n}
 
 
 class NeonCommand(BaseModel):
@@ -1547,10 +1613,35 @@ async def text_to_speech(req: TtsRequest):
 # ============================================================
 import live_interview  # noqa: E402
 
+# 条件 → 説明（制御主体）。Unity の ExperimentConditionManager と同じ（A・B＝AI、C・D＝人間）
+CONDITION_EVALUATOR = {"A": "AI", "B": "AI", "C": "human", "D": "human"}
+
+
+def live_voice_for(meta: dict, practice: bool) -> tuple[str, dict]:
+    """この回の面接官の声を決める。返り値は（声, ログ用の情報）。
+    群は Quest が報告している値を使う（参加者IDが一致するときだけ）。分からなければ LIVE_VOICE にして警告を残す。"""
+    if OPEN_LAB_MODE or practice:
+        return LIVE_VOICE, {"rule": "open_lab" if OPEN_LAB_MODE else "practice"}
+    evaluator = CONDITION_EVALUATOR.get(str(meta.get("condition_id") or "").strip().upper())
+    quest = EXPERIMENT["quest_status"] or {}
+    group = quest.get("group") if quest.get("participant_id") == meta.get("participant_id") else None
+    if evaluator is None or group not in (1, 2, 3, 4):
+        logger.error("LIVE voice: 群または条件が分からないため既定の声 %s を使います（condition=%s group=%s）",
+                     LIVE_VOICE, meta.get("condition_id"), group)
+        return LIVE_VOICE, {"rule": "fallback", "evaluator": evaluator, "group": group,
+                            "warning": "群または条件が分からないため、既定の声を使っています"}
+    first, second = LIVE_VOICE_PAIR
+    ai_voice, human_voice = (first, second) if group in (1, 2) else (second, first)
+    voice = ai_voice if evaluator == "AI" else human_voice
+    return voice, {"rule": "pair", "evaluator": evaluator, "group": group,
+                   "ai_voice": ai_voice, "human_voice": human_voice}
+
+
 live_interview.attach(app, SimpleNamespace(
+    voice_for=live_voice_for,
     logger=logger, log_conversation=log_conversation, redact=_redact, ws_authorized=ws_authorized,
     api_key=GEMINI_API_KEY, model=LIVE_MODEL, voice=LIVE_VOICE, turn_timeout=LIVE_TURN_TIMEOUT_SEC,
-    record_qa=record_qa, sync=SYNC.emit,
+    record_qa=record_qa, discard_qa=discard_qa, sync=SYNC.emit,
     closing_text=CLOSING_TEXT, demo_closing_text=DEMO_CLOSING_TEXT,
     open_lab=OPEN_LAB_MODE, open_lab_sec=OPEN_LAB_DURATION_SEC,
 ))

@@ -102,6 +102,14 @@ def set_debug(**changes) -> None:
         s.apply_debug()
 
 
+async def request_repeat() -> dict:
+    """実験者の［聞き返しに応じる］。実行中の Live 面接に、直前の質問の読み直しを頼む。"""
+    active = [s for s in list(_SESSIONS) if s.live is not None and s.flow is not None]
+    if not active:
+        return {"ok": False, "message": "Live の面接が始まっていません。"}
+    return await active[-1].request_repeat()
+
+
 def attach(app, ctx: SimpleNamespace) -> None:
     """main.py から呼ぶ。ctx には logger, log_conversation, redact, ws_authorized,
     api_key, model, voice, closing_text, demo_closing_text, open_lab, open_lab_sec, turn_timeout を入れる。"""
@@ -143,6 +151,16 @@ class LiveInterviewSession:
         self._last_question = ""             # 直前に参加者へ提示した面接官の発話（総評用の記録）
         self._all_questions: list[dict] = []  # この面接の主要質問（デバッグで減らす前）
         self.practice = False                 # 本番前の練習面接（question_set=0）。総評に含めない
+        self.voice = ctx.voice                # この回の面接官の声（start で決める）
+        # 聞き返し（実験者の［聞き返しに応じる］）用
+        self._spoken: tuple[str, Action | None] = ("", None)   # 直前に参加者へ提示した発話とその行動
+        self._question_before: dict[str, tuple[str, Action | None]] = {}  # answer_id -> その回答の直前の発話
+        self._qa_entry: dict[str, dict] = {}  # answer_id -> 総評用に記録した質問と回答（取り消し用）
+        self._latest_uid = 0                  # 最後に始めた面接官の発話
+        self._latest_playing = False          # その発話が Quest でまだ鳴っている（再生終了の報告前）
+        self._aborted: set[int] = set()       # 聞き返しで止めた発話
+        self._repeat_after: dict[int, tuple] = {}  # 止めた発話の受信が終わったら始める読み直し
+        self._repeat_on_answer_end = False    # 参加者の録音中に押された：ボタンを離したら読み直す
 
     def max_probes_setting(self) -> int:
         if self.practice:
@@ -224,6 +242,8 @@ class LiveInterviewSession:
             action = self._utterance_action.get(uid)
             self.sync("playback_end", utterance_id=uid, phase=action.kind if action else None,
                       question_id=action.question_id if action else None)
+            if uid == self._latest_uid:
+                self._latest_playing = False
             STATUS.update(state="listening")
         elif t == "reaction":
             self.log({"type": "reaction", **{k: v for k, v in m.items() if k != "type"}})
@@ -254,8 +274,12 @@ class LiveInterviewSession:
         self.flow = InterviewFlow(self.questions_setting(), closing, total_sec=total, topic_sec=st["topic_sec"],
                                   max_probes=self.max_probes_setting(), closing_margin_sec=st["closing_margin_sec"],
                                   intro_text=intro)
+        # 面接官の声：本番は群と条件（AI／人間と説明）で決まる。練習・オープンラボは既定の声（main.live_voice_for）
+        voice_for = getattr(self.ctx, "voice_for", None)
+        self.voice, voice_info = voice_for(self.meta, self.practice) if voice_for else (self.ctx.voice, {})
         STATUS.clear()
-        STATUS.update(state="connecting", **self.meta, model=self.ctx.model)
+        STATUS.update(state="connecting", **self.meta, model=self.ctx.model, voice=self.voice,
+                      voice_warning=voice_info.get("warning"))
         if DEBUG["max_probes"] is not None or DEBUG["drop_last_question"]:
             self.ctx.logger.warning("LIVE debug: %s (normal max_probes=%s, %d questions)",
                                     DEBUG, st["max_probes"], len(questions))
@@ -264,7 +288,7 @@ class LiveInterviewSession:
             response_modalities=["AUDIO"],
             system_instruction=SYSTEM_INSTRUCTION + (DEMO_EXTRA if self.ctx.open_lab else ""),
             speech_config=types.SpeechConfig(voice_config=types.VoiceConfig(
-                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=self.ctx.voice))),
+                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=self.voice))),
             realtime_input_config=types.RealtimeInputConfig(
                 automatic_activity_detection=types.AutomaticActivityDetection(disabled=True)),
             input_audio_transcription=types.AudioTranscriptionConfig(),
@@ -275,13 +299,13 @@ class LiveInterviewSession:
         self.live = await self._stack.enter_async_context(client.aio.live.connect(model=self.ctx.model, config=cfg))
         dt = time.perf_counter() - t0
         STATUS.update(state="ready", connect_sec=round(dt, 2))
-        self.ctx.logger.info("LIVE connected model=%s voice=%s %.2fs session=%s", self.ctx.model, self.ctx.voice, dt, self.meta)
-        self.sync("live_ready", connect_sec=round(dt, 2))
-        self.log({"type": "session_start", "practice": self.practice, "model": self.ctx.model, "voice": self.ctx.voice,
-                  "questions_version": self.bank.get("version"), "total_sec": total, "connect_sec": round(dt, 2),
+        self.ctx.logger.info("LIVE connected model=%s voice=%s %.2fs session=%s", self.ctx.model, self.voice, dt, self.meta)
+        self.sync("live_ready", connect_sec=round(dt, 2), voice=self.voice)
+        self.log({"type": "session_start", "practice": self.practice, "model": self.ctx.model, "voice": self.voice,
+                  "voice_rule": voice_info, "questions_version": self.bank.get("version"), "total_sec": total, "connect_sec": round(dt, 2),
                   "max_probes": self.flow.max_probes, "main_questions": len(self.flow.questions),
                   "debug": dict(DEBUG)})
-        await self.send_json({"type": "ready", "model": self.ctx.model, "voice": self.ctx.voice,
+        await self.send_json({"type": "ready", "model": self.ctx.model, "voice": self.voice,
                               "input_rate": INPUT_RATE, "output_rate": OUTPUT_RATE})
 
     async def begin(self) -> None:
@@ -302,6 +326,8 @@ class LiveInterviewSession:
             await self.send_json({"type": "answer_ignored", "answer_id": answer_id, "reason": "面接官の発話中"})
             return
         self.sync("answer_start", answer_id=answer_id)
+        self._question_before[answer_id] = self._spoken
+        self._latest_playing = False
         self._answer_id = answer_id
         self._answer_bytes = 0
         self._activity_started = False
@@ -329,6 +355,14 @@ class LiveInterviewSession:
         self._answer_id = None
         self.sync("answer_end", answer_id=aid, answer_audio_sec=round(nbytes / (INPUT_RATE * 2), 2),
                   ignored=not self._activity_started)
+        if self._repeat_on_answer_end:
+            # 録音中に［聞き返しに応じる］が押された：この発言は聞き返しとして扱い、判定（追質問など）をしない
+            self._repeat_on_answer_end = False
+            text, src = self._question_before.get(aid) or self._spoken
+            if text:
+                self._pending = bytearray()
+                await self._start_repeat(text, src, aid, close_activity=self._activity_started)
+                return
         if not self._activity_started:
             # 0.4 秒未満：Live には何も送っていないので、そのまま捨てる
             self._pending = bytearray()
@@ -363,6 +397,7 @@ class LiveInterviewSession:
     async def _stream_turn(self, uid: int, action: Action, t_ref: float, answer_id: str | None,
                            retry: bool = False) -> None:
         is_final = action.kind == "closing"
+        self._latest_uid, self._latest_playing = uid, True
         # 逐語で話すべき発話（主要質問・締め）は、出だしが指定の文と違ったら参加者に流さない
         expected_norm = _normalize(action.text) if action.text else ""
         diverged = False
@@ -385,7 +420,7 @@ class LiveInterviewSession:
                     continue
                 if sc.output_transcription and sc.output_transcription.text:
                     out_text.append(sc.output_transcription.text)
-                    if expected_norm and not diverged and not retry:
+                    if expected_norm and not diverged and not retry and uid not in self._aborted:
                         so_far = _normalize("".join(out_text))
                         # 出だし2文字が指定の文と違えば、別のことを話し始めたとみなす（「申し訳…」など）
                         if len(so_far) >= 2 and not expected_norm.startswith(so_far[:2]):
@@ -395,8 +430,8 @@ class LiveInterviewSession:
                 if sc.model_turn:
                     for part in sc.model_turn.parts or []:
                         if part.inline_data and part.inline_data.data:
-                            if diverged:
-                                continue  # 参加者には流さない
+                            if diverged or uid in self._aborted:
+                                continue  # 参加者には流さない（聞き返しで止めた発話も）
                             if first_audio is None:
                                 first_audio = time.perf_counter() - t_ref
                             audio_bytes += len(part.inline_data.data)
@@ -418,22 +453,29 @@ class LiveInterviewSession:
 
         text = "".join(out_text).strip()
         user_text = "".join(in_text).strip()
+        aborted = uid in self._aborted
         # 総評用に、直前の質問とそれへの回答を記録する（読み直しの発話では回答を二重に数えない）
-        if user_text and not retry and not self.practice:   # 練習の回答は総評に含めない
-            self.ctx.record_qa(self.meta.get("participant_id"), self.meta.get("session_number"),
-                               self._last_question, user_text)
-        if text and not diverged:
+        # 聞き返し（"repeat"・聞き返しで止めた発話）のときの参加者の発言は、回答ではないので記録しない
+        if (user_text and not retry and not self.practice   # 練習の回答は総評に含めない
+                and not aborted and action.kind != "repeat"):
+            entry = self.ctx.record_qa(self.meta.get("participant_id"), self.meta.get("session_number"),
+                                       self._last_question, user_text)
+            if entry is not None and answer_id:
+                self._qa_entry[answer_id] = entry
+        if text and not diverged and not aborted:
             self._last_question = text
+            self._spoken = (text, action)
         # 逐語で話すべき文と、実際に話した文を照合する（指示違反は実験者が確認できるように）
         verbatim_ok = None
-        if action.text:
+        if action.text and not aborted:
             verbatim_ok = _normalize(action.text) == _normalize(text) if text else None
             if verbatim_ok is False:
                 await self.send_json({"type": "warning", "message":
                                       f"逐語の質問と異なる発話{'（読み直し後）' if retry else '（流すのを止め、読み直します）' if diverged else ''}: {text}"})
-        # 打ち切った発話は、Unity 側で残りの音を捨てさせる
-        await self.send_json({"type": "utterance_end", "utterance_id": uid, "text": "" if diverged else text,
-                              "is_final": is_final and not diverged, "cancelled": diverged})
+        # 打ち切った発話は、Unity 側で残りの音を捨てさせる（聞き返しで止めた発話は、止めた時点で送り済み）
+        if not aborted:
+            await self.send_json({"type": "utterance_end", "utterance_id": uid, "text": "" if diverged else text,
+                                  "is_final": is_final and not diverged, "cancelled": diverged})
 
         latency = None if first_audio is None else round(first_audio, 2)
         STATUS.update(last_server_latency_sec=latency)
@@ -445,8 +487,15 @@ class LiveInterviewSession:
                   "question_id": action.question_id, "reason": action.reason,
                   "server_first_audio_sec": latency, "audio_sec": round(audio_bytes / (OUTPUT_RATE * 2), 1),
                   "user_text": user_text, "assistant_text": text, "expected_text": action.text,
-                  "verbatim_ok": verbatim_ok, "cancelled": diverged, "retry": retry})
+                  "verbatim_ok": verbatim_ok, "cancelled": diverged, "retry": retry,
+                  "aborted_for_repeat": aborted})
 
+        if aborted:
+            # 聞き返しで止めた発話の受信が終わった：直前の質問の読み直しを始める
+            pending = self._repeat_after.pop(uid, None)
+            if pending:
+                await self._start_repeat(*pending, close_activity=False)
+            return
         if diverged:
             # 同じ主要質問（同じ行動）をもう一度だけ逐語で読ませる。進行は二重に進まない（同じ action_id）
             await self.live.send_client_content(
@@ -457,6 +506,78 @@ class LiveInterviewSession:
             new_uid = self._utterance_id
             self._utterance_action[new_uid] = action
             await self._stream_turn(new_uid, action, time.perf_counter(), answer_id, retry=True)
+
+    # ── 聞き返し（実験者の［聞き返しに応じる］） ──
+    async def request_repeat(self) -> dict:
+        """参加者が「もう一度お願いします」などと聞き返したときに実験者が押す。
+        直前の質問をそのまま読み直し、追質問や話題の進行には数えない。押した時点の状態で動きが変わる：
+          - 参加者の録音中：ボタンを離したら、その発言を判定せずに直前の質問を読み直す
+          - 聞き返しへの応答を面接官が生成中・再生中：それを止めて取り消し（数えない）、その前の質問を読み直す
+          - 待機中（参加者が A ボタンを押さずに聞き返した など）：直前の発話を読み直す"""
+        if not self.live or not self.flow:
+            return {"ok": False, "message": "面接が始まっていません。"}
+        if self.flow.finished:
+            return {"ok": False, "message": "締めの言葉の後なので、読み直しません。"}
+        if self._answer_id is not None:
+            self._repeat_on_answer_end = True
+            self._note_repeat("after_answer", answer_id=self._answer_id)
+            return {"ok": True, "mode": "after_answer",
+                    "message": "参加者がボタンを離したら、直前の質問を読み直します（この発言は追質問に数えません）。"}
+
+        uid = self._latest_uid
+        action = self._utterance_action.get(uid)
+        running = self._turn_task is not None and not self._turn_task.done()
+        if action is not None and (running or self._latest_playing):
+            if action.kind == "repeat":
+                return {"ok": False, "message": "読み直しの最中です。"}
+            if action.answer_id is None or action.answer_id not in self._question_before:
+                return {"ok": False, "message": "面接官が最初の質問を読み上げている途中です。読み終わってから押してください。"}
+            text, src = self._question_before[action.answer_id]
+            if not text:
+                return {"ok": False, "message": "読み直す質問が見つかりません。"}
+            # 聞き返しへの応答として出しかけた発話を止めて取り消す（追質問・話題の進行に数えない）
+            self._aborted.add(uid)
+            self.flow.void(action.action_id)
+            entry = self._qa_entry.pop(action.answer_id, None)
+            if entry is not None:
+                self.ctx.discard_qa(self.meta.get("participant_id"), self.meta.get("session_number"), entry)
+            self._last_question = text
+            self._spoken = (text, src)
+            self._latest_playing = False
+            await self.send_json({"type": "utterance_end", "utterance_id": uid, "text": "",
+                                  "is_final": False, "cancelled": True})
+            STATUS.update(topic_index=self.flow.topic_index, probes=self.flow.probes)
+            self._note_repeat("cancel_response", utterance_id=uid, answer_id=action.answer_id,
+                              voided_phase=action.kind, voided_question_id=action.question_id)
+            if running:
+                self._repeat_after[uid] = (text, src, action.answer_id)   # 受信が終わってから読み直す
+            else:
+                await self._start_repeat(text, src, action.answer_id, close_activity=False)
+            return {"ok": True, "mode": "cancel_response",
+                    "message": "面接官の応答を止めて、直前の質問を読み直します（その応答は数えません）。"}
+
+        text, src = self._spoken
+        if not text:
+            return {"ok": False, "message": "読み直す質問がまだありません。"}
+        self._note_repeat("reread_last")
+        await self._start_repeat(text, src, None, close_activity=False)
+        return {"ok": True, "mode": "reread_last", "message": "直前の質問を読み直します。"}
+
+    def _note_repeat(self, mode: str, **fields) -> None:
+        self.sync("repeat_requested", mode=mode, **fields)
+        self.log({"type": "repeat_requested", "mode": mode, **fields})
+
+    async def _start_repeat(self, text: str, src: Action | None, answer_id: str | None,
+                            close_activity: bool) -> None:
+        action = self.flow.make_repeat(src, text, answer_id)
+        instr = f"【指示】【逐語】「{text}」謝罪や前置きは付けず、この文だけをそのまま読み上げてください。"
+        await self.live.send_client_content(
+            turns=types.Content(role="user", parts=[types.Part(text=instr)]), turn_complete=not close_activity)
+        if close_activity:
+            await self.live.send_realtime_input(activity_end=types.ActivityEnd())
+            self._activity_started = False
+        STATUS.update(state="waiting_response")
+        self._start_turn(action, t_ref=time.perf_counter(), answer_id=answer_id)
 
     def on_playback_started(self, uid, m: dict) -> None:
         action = self._utterance_action.get(uid)
