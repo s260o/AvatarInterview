@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using UnityEngine;
 
 /// <summary>
@@ -60,8 +61,10 @@ public class NonverbalReactionController : MonoBehaviour
     [Tooltip("前の相槌が鳴り終わってから、次の相槌を鳴らせるまでの間（秒）")]
     public float backchannelGapSeconds = 1.0f;
     [Range(0f, 1f)] public float backchannelVolume = 1.0f;
-    [Tooltip("相槌の音声。空なら Resources/Backchannels の全部を使う（Server/make_backchannels.py で作る）")]
+    [Tooltip("相槌の音声。空なら、その回の面接官の声に合わせて Resources/Backchannels/<声の名前> を使う（Server/make_backchannels.py で作る）")]
     public AudioClip[] backchannelClips;
+    [Tooltip("面接官の声が分からないとき（旧経路など）に使う相槌のフォルダ名（Resources/Backchannels/<この名前>）")]
+    public string defaultBackchannelVoice = "Charon";
     [Tooltip("相槌を鳴らす AudioSource。空なら面接官の声と同じもの（口パクも動く）")]
     public AudioSource backchannelOutput;
 
@@ -78,6 +81,7 @@ public class NonverbalReactionController : MonoBehaviour
 
     private float _backchannelEnd = -999f;   // 鳴らしている相槌が終わる時刻
     private int _lastClip = -1;
+    private readonly Dictionary<string, AudioClip[]> _clipsByVoice = new Dictionary<string, AudioClip[]>();
 
     private bool _candidateInThisPause;
     private float _lastNod = -999f;
@@ -102,10 +106,8 @@ public class NonverbalReactionController : MonoBehaviour
         if (legacyClient == null) legacyClient = FindObjectOfType<VoiceInterviewClient>(true);
         // 旧方式（内部タイマーの頷き）と同時に動かさない
         if (interviewer != null) interviewer.externalNodControl = true;
-        if (backchannelClips == null || backchannelClips.Length == 0)
-            backchannelClips = Resources.LoadAll<AudioClip>("Backchannels");
-        if (backchannelVoice && backchannelClips.Length == 0)
-            Debug.LogWarning("[NonverbalReaction] 相槌の音声がありません（Server/make_backchannels.py で Assets/Resources/Backchannels に作る）");
+        if (backchannelVoice && CurrentClips().Length == 0)
+            Debug.LogWarning($"[NonverbalReaction] 相槌の音声がありません（Server/make_backchannels.py で Assets/Resources/Backchannels/{defaultBackchannelVoice} に作る）");
     }
 
     void OnDisable()
@@ -238,7 +240,9 @@ public class NonverbalReactionController : MonoBehaviour
     /// <summary>発話の間に、ときどき相槌を声で返す（同じ言葉は続けない）。</summary>
     private void Backchannel(float now)
     {
-        if (!backchannelVoice || backchannelClips == null || backchannelClips.Length == 0) return;
+        if (!backchannelVoice) return;
+        var clips = CurrentClips();
+        if (clips.Length == 0) { Log("backchannel", false, "no_clips"); return; }
         // 自己紹介など、相槌を出さない話題（interview_questions.json の allow_backchannel=false）
         if (liveClient != null && liveClient.IsActive && !liveClient.CurrentAllowBackchannel)
         { Log("backchannel", false, "topic"); return; }
@@ -249,13 +253,29 @@ public class NonverbalReactionController : MonoBehaviour
         var output = BackchannelOutput();
         if (output == null) { Log("backchannel", false, "no_output"); return; }
 
-        int i = Random.Range(0, backchannelClips.Length);
-        if (backchannelClips.Length > 1 && i == _lastClip) i = (i + 1 + Random.Range(0, backchannelClips.Length - 1)) % backchannelClips.Length;
+        int i = Random.Range(0, clips.Length);
+        if (clips.Length > 1 && i == _lastClip) i = (i + 1 + Random.Range(0, clips.Length - 1)) % clips.Length;
         _lastClip = i;
-        _backchannelEnd = now + backchannelClips[i].length;
-        output.PlayOneShot(backchannelClips[i], backchannelVolume);
+        _backchannelEnd = now + clips[i].length;
+        output.PlayOneShot(clips[i], backchannelVolume);
         backchannelsExecuted++;
-        Log("backchannel", true, backchannelClips[i].name);
+        Log("backchannel", true, clips[i].name);
+    }
+
+    /// <summary>今の面接官の声に合った相槌の音声（AI／人間と説明する回で声が変わるため）。</summary>
+    private AudioClip[] CurrentClips()
+    {
+        if (backchannelClips != null && backchannelClips.Length > 0) return backchannelClips;   // インスペクタで指定したもの
+        string voice = liveClient != null && liveClient.IsActive && !string.IsNullOrEmpty(liveClient.CurrentVoice)
+            ? liveClient.CurrentVoice : defaultBackchannelVoice;
+        if (!_clipsByVoice.TryGetValue(voice, out var clips))
+        {
+            clips = Resources.LoadAll<AudioClip>("Backchannels/" + voice);
+            _clipsByVoice[voice] = clips;
+            if (clips.Length == 0)
+                Debug.LogWarning($"[NonverbalReaction] 声 {voice} の相槌の音声がありません（Server/make_backchannels.py --voice {voice}）");
+        }
+        return clips;
     }
 
     private AudioSource BackchannelOutput()

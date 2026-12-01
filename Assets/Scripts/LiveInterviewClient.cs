@@ -60,6 +60,8 @@ public class LiveInterviewClient : MonoBehaviour
     /// <summary>今答えている質問で、相槌の声を出してよいか（自己紹介では false）。</summary>
     public bool CurrentAllowBackchannel { get; private set; } = true;
     public string CurrentQuestionId { get; private set; } = "";
+    /// <summary>この回の面接官の声（サーバーが ready で知らせる。AI／人間と説明する回で変わる）。相槌の音声をこの声に合わせる</summary>
+    public string CurrentVoice { get; private set; } = "";
     public string LastBotText => lastBotText;
     public float LastLatencySec => lastLatencySec;
 
@@ -210,6 +212,7 @@ public class LiveInterviewClient : MonoBehaviour
         {
             case "ready":
                 state = State.Ready;
+                CurrentVoice = JsonField(text, "voice") ?? "";
                 Debug.Log($"[LiveInterview] 準備完了（{JsonField(text, "model")} / {JsonField(text, "voice")}）");
                 if (!_beginSent) { _beginSent = true; Send(Json(("type", "begin_interview"))); }
                 break;

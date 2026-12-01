@@ -1,12 +1,14 @@
 """High 条件で参加者の発話の間に鳴らす相槌の音声（「はい」「うん」など）を作るスクリプト。
 
 面接と同じ Gemini Live のモデル・声で作るので、面接官の声と同じ声質になる。
-音声は Unity の Assets/Resources/Backchannels/ に WAV（24kHz mono 16bit）で保存され、
-NonverbalReactionController が Resources から読み込んで使う。
+音声は Unity の Assets/Resources/Backchannels/<声の名前>/ に WAV（24kHz mono 16bit）で保存され、
+NonverbalReactionController が、その回の面接官の声と同じフォルダから読み込んで使う。
+面接官の声は AI／人間と説明する回で変わる（.env の GEMINI_LIVE_VOICE_PAIR）ので、組の両方の声で作っておく。
 
 使い方（Server フォルダで実行）:
-    python make_backchannels.py            # 全部作る（既にあるものは上書き）
-    python make_backchannels.py はい うん   # 指定したものだけ作る
+    python make_backchannels.py                    # 既定の声（GEMINI_LIVE_VOICE）で全部作る（既にあるものは上書き）
+    python make_backchannels.py --voice Fenrir     # 声を指定して全部作る
+    python make_backchannels.py はい うん           # 指定したものだけ作る
 
 できた音声は必ず耳で確認する（余計な言葉が入っていないか・長すぎないか）。
 """
@@ -23,7 +25,11 @@ from google.genai import types
 load_dotenv(Path(__file__).with_name(".env"), override=True)
 MODEL = os.environ.get("GEMINI_LIVE_MODEL", "gemini-3.8-live")
 VOICE = os.environ.get("GEMINI_LIVE_VOICE", os.environ.get("GEMINI_TTS_VOICE", "Charon"))
-OUT_DIR = Path(__file__).resolve().parent.parent / "Assets" / "Resources" / "Backchannels"
+if "--voice" in sys.argv:
+    i = sys.argv.index("--voice")
+    VOICE = sys.argv[i + 1]
+    del sys.argv[i:i + 2]
+OUT_DIR = Path(__file__).resolve().parent.parent / "Assets" / "Resources" / "Backchannels" / VOICE
 RATE = 24000
 
 # ファイル名 → 言う言葉

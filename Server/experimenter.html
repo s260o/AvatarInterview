@@ -103,6 +103,10 @@
       <span class="muted" style="font-size:13px">本番前に1回（約2分・1問）。本番の回数には数えず、総評にも含めません。AI／人間の教示はしません</span>
     </div>
     <div class="row" style="margin-top:10px">
+      <button id="btnRepeat">聞き返しに応じる</button>
+      <span class="muted" style="font-size:13px">参加者が「もう一度お願いします」などと聞き返したら押す。直前の質問をそのまま読み直し、追質問には数えません（面接官がすでに応答し始めていたら、それを止めて取り消します）</span>
+    </div>
+    <div class="row" style="margin-top:10px">
       <button id="btnRecover">アバター復旧</button>
       <span class="muted" style="font-size:13px">読み上げや録音が止まって固まったときに、アバターを待機状態へ戻します</span>
     </div>
@@ -381,6 +385,18 @@ $("btnSet").onclick = () => {
 };
 $("btnReset").onclick = (e) => confirmTwice(e.currentTarget, "進行リセット", () => send("reset_participant"));
 $("btnRecover").onclick = () => send("recover_avatar");
+$("btnRepeat").onclick = async () => {
+  try {
+    const res = await fetch("/api/experiment/repeat", { method: "POST" });
+    const body = await res.json();
+    if (!res.ok) throw new Error(body.detail || res.statusText);
+    showMsg(body.message);
+    log(`聞き返し（${body.mode}）: ${body.message}`);
+  } catch (e) {
+    showMsg(`聞き返しに応じられません: ${e.message}`, true);
+    log(`聞き返し失敗: ${e.message}`);
+  }
+};
 
 const fmtTime = (sec) => {
   const s = Math.max(0, Math.floor(sec));
@@ -420,6 +436,7 @@ function render(st) {
   $("btnSet").disabled = !connected || active;
   $("btnReset").disabled = !connected || active;
   $("btnRecover").disabled = !connected;
+  $("btnRepeat").disabled = !connected || !(active || practice);
 
   // 警告
   const alerts = [];
@@ -453,6 +470,7 @@ function render(st) {
   else if (q.audio_pipeline !== "live") $("liveInfo").textContent = "旧経路（録音 → 認識 → 生成 → 合成）";
   else {
     const parts = ["Live"];
+    if (lv.voice) parts.push(`声 ${lv.voice}`);
     if (lv.topic_index != null && lv.topic_index >= 0) parts.push(`質問 ${lv.topic_index + 1}/3・追質問 ${lv.probes ?? 0}/2`);
     if (q.live_latency_sec >= 0) parts.push(`応答遅延 ${q.live_latency_sec.toFixed(1)}秒`);
     else if (lv.last_server_latency_sec != null) parts.push(`サーバー側の遅延 ${lv.last_server_latency_sec}秒`);
@@ -528,6 +546,8 @@ function render(st) {
     alerts.push(`デバッグ設定が有効です（${dbgItems.join("・")}）。本番の前に、下の「デバッグ」で解除してください。`);
 
   const neonAlert = renderNeon(st.neon || {}, active);
+  if (active && (st.live || {}).voice_warning)
+    alerts.push(`面接官の声: ${st.live.voice_warning}（声 ${st.live.voice}）。参加者IDと群の設定を確認してください。`);
   if (neonAlert) alerts.push(neonAlert);
   const polarAlert = renderPolar(st.polar || {}, active);
   if (polarAlert) alerts.push(polarAlert);
